@@ -189,3 +189,105 @@ def test_sequential_fdkv_reduces_error_protects_golden_and_roundtrips(tmp_path):
     assert new_bad_err < base_bad_err * 0.7
     assert gold_drift < 0.05
     assert 0 <= join_structure_fold("a|b|c") < 5
+
+
+def test_same_db_full_control_survives_missing_direction_and_restores_weights(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from hashlib import sha256
+    from wsp_card.runs import dev_fdkv_surgery as surgery
+
+    monkeypatch.setattr(surgery, "DEFAULT_FFN_LAYER", "ffn")
+    monkeypatch.setattr(surgery, "DEFAULT_HEAD_LAYER", "head")
+    adapter = _SyntheticAdapter(seed=3)
+    rows, golden, occurrences = _synthetic_dataset(adapter)
+    for i, bad in enumerate(tuple(rows[20:])):
+        # Two same-structure clean controls with the target's log truth.
+        for j in range(2):
+            ex = {name: tensor.clone() for name, tensor in rows[(2*i+j) % 20].example.items()}
+            raw = adapter.forward_with_hooks([ex], ("head",))[1]["head"]["output"][0, 0]
+            weight = adapter.head.weight[0]
+            ex["skip"] += (1+math.log1p(bad.truth)-raw) * weight / weight.square().sum()
+            uid = f"extra-{i}-{j}"
+            record = replace(bad.record, uid=uid, aligned_feat_vec=np.array([0.5, 0.5]), model_input=ex)
+            rows.append(replace(bad, record=record, example=ex, baseline=bad.truth, statement_id=uid))
+    before = [layer.weight.clone() for layer in (adapter.ffn, adapter.head)]
+    result = surgery.fit_same_db_development(adapter, rows, golden, occurrences, output=tmp_path, batch_size=11)
+    assert result["clean_weights_restored"]
+    assert all(torch.equal(layer.weight, w) for layer,w in zip((adapter.ffn,adapter.head),before))
+    assert set(result["patches"]) == {"sequential_ffn_then_head_weighted", "sequential_ffn_then_head_underboost"}, result["skipped"]
+    for receipt in result["patches"].values():
+        data = (tmp_path / receipt["file"]).read_bytes()
+        assert receipt["sha256"] == sha256(data).hexdigest() and receipt["bytes"] == len(data)
+        assert receipt["support_mode"] == "full_support_development_control"
+        assert set(load_lowrank_patch(tmp_path/receipt["file"])) == {"ffn","head"}
+    assert len(result["skipped"]) == 2 and all(k.startswith("balanced_") for k in result["skipped"])
+    assert result["diagnostics"]["golden_occurrences"] == sum(occurrences)
+    assert result["diagnostics"]["support_groups"]["over_join4plus"]["matched_noncollision"] > 0
+
+
+def test_same_db_matching_and_balance_require_correct_structure():
+    from dataclasses import replace
+    from wsp_card.runs import dev_fdkv_surgery as surgery
+
+    adapter = _SyntheticAdapter()
+    original, _, _ = _synthetic_dataset(adapter)
+    rows, scores = [], {}
+    for i, (sign, joins) in enumerate([(1,2),(1,4),(-1,2),(-1,4)]):
+        for j in range(5):
+            uid = f"{i}-{j}"
+            row = original[0]
+            rec = replace(row.record, uid=uid, join_subgraph_sig=f"shape{i}", num_joins=joins,
+                          true_log_card=5.0, aligned_feat_vec=np.array([j/5.0, i/5.0]))
+            rows.append(replace(row, record=rec, statement_id=uid, truth=math.exp(5)))
+            scores[uid] = 5.0 + (sign*3 if j<3 else 0)
+    evidence = surgery._SameDatabaseSupport(rows,scores)
+    _, pairs, groups, profile = surgery._balanced_support(rows,evidence)
+    assert all(len(v)==3 for v in groups.values())
+    assert len(pairs) == 12 and all(g["selected"] == 3 for g in profile.values())
+    for uid, matches in pairs.items():
+        assert len(set(matches)) == 2
+        assert all(evidence.structure[m] == evidence.structure[uid] and abs(evidence.error[m]) < 0.3 for m in matches)
+    # Accurate rows from other structures cannot replace missing same-structure controls.
+    minority = "3-4"
+    smaller = surgery._SameDatabaseSupport([r for r in rows if r.record.uid != minority], scores)
+    _, _, groups, profile = surgery._balanced_support(rows[:-1],smaller)
+    assert profile["under_join4plus"]["matched_noncollision"] == 0 and not any(groups.values())
+
+
+def test_same_db_empty_cv_folds_and_absent_clean_are_reported(monkeypatch):
+    from dataclasses import replace
+    from wsp_card.runs import dev_fdkv_surgery as surgery
+
+    monkeypatch.setattr(surgery, "DEFAULT_FFN_LAYER", "ffn")
+    adapter = _SyntheticAdapter()
+    rows, golden, weights = _synthetic_dataset(adapter)
+    rows = [replace(r,record=replace(r.record,join_subgraph_sig="one")) for r in rows[20:]]
+    result = surgery.evaluate_support_5fold_cv(adapter,rows,set(),set(),golden,weights,
+                                               ("head",None,HeadKVConfig(layer="head")))
+    assert result["evaluated_folds"] == 0 and len(result["skipped_folds"]) == 5
+    assert result["max_clean_p99"] is None and result["all_p99_geom_ratio"] is None
+
+
+def test_same_db_immutable_patch_retries_and_conflicts(tmp_path):
+    destination = tmp_path / "candidate.pt"
+    delta = {"head": torch.tensor([[1., 2., 3.]])}
+    first = save_lowrank_patch(destination, delta, immutable=True)
+    second = save_lowrank_patch(destination, delta, immutable=True)
+    assert first == second
+    with pytest.raises(ValueError, match="existing candidate differs"):
+        save_lowrank_patch(destination, {"head": -delta["head"]}, immutable=True)
+    assert torch.allclose(load_lowrank_patch(destination)["head"], delta["head"].double())
+
+
+def test_cv_with_nonempty_test_partitions_and_no_clean_rows(monkeypatch):
+    from wsp_card.runs import dev_fdkv_surgery as surgery
+
+    monkeypatch.setattr(surgery, "DEFAULT_FFN_LAYER", "ffn")
+    adapter = _SyntheticAdapter()
+    rows, golden, weights = _synthetic_dataset(adapter)
+    high = rows[20:]
+    result = surgery.evaluate_support_5fold_cv(adapter, high, set(), set(), golden, weights,
+                                               ("head", None, HeadKVConfig(layer="head")))
+    assert result["evaluated_folds"] == len({join_structure_fold(r.record.join_subgraph_sig) for r in high})
+    assert result["all_p99_geom_ratio"] > 0 and result["max_clean_p99"] is None
+    assert sum(f["held_rows"] for f in result["folds"]) == len(high)

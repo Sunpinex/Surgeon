@@ -14,12 +14,16 @@ Implements:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import io
 import json
 import math
+import os
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from time import perf_counter
 
@@ -31,7 +35,7 @@ from cardest_doctor.framework.pg_audit import _atomic_json
 from wsp_card.adapters.base import BaseCardAdapter
 from wsp_card.adapters.price_adapter import PRICEAdapter, aligned_price_features
 from wsp_card.agent.judge_session import native_judge_clients
-from wsp_card.core.honest_boundary import CleanPair, diagnose_cluster, diagnose_clusters
+from wsp_card.core.honest_boundary import CleanPair, _SupportEvidence, _diagnose, diagnose_cluster, diagnose_clusters
 from wsp_card.core.nullspace_ops import (
     finite_difference_residual,
     kv_delta,
@@ -184,8 +188,8 @@ def capture_layer_state(
             if inp is not None and inp.ndim == 3:
                 inp = inp[:, 0]
             if inp is not None:
-                inputs_acc[name].append(inp.detach().cpu())
-            outputs_acc[name].append(out.detach().cpu())
+                inputs_acc[name].append(inp.detach().to(device="cpu", copy=True, memory_format=torch.contiguous_format))
+            outputs_acc[name].append(out.detach().to(device="cpu", copy=True, memory_format=torch.contiguous_format))
     result = {
         name: {
             "input": torch.cat(inputs_acc[name]) if inputs_acc[name] else None,
@@ -232,6 +236,10 @@ def _native_tail_callable(
     return tail
 
 
+class _InsufficientFit(ValueError):
+    """The registered support eligibility conditions leave too little fitting evidence."""
+
+
 @torch.no_grad()
 def fit_ffn_finite_difference_kv(
     adapter: BaseCardAdapter,
@@ -244,6 +252,7 @@ def fit_ffn_finite_difference_kv(
     head_layer: str = DEFAULT_HEAD_LAYER,
     batch_size: int = 128,
     precomputed_state: dict | None = None,
+    matched_controls: dict | None = None,
 ) -> tuple[Tensor, dict]:
     """Fit intermediate FFN delta using two-sided finite difference + soft-nullspace KV."""
     n = len(rows)
@@ -269,11 +278,18 @@ def fit_ffn_finite_difference_kv(
     clean_idx = np.where(mask & (~is_collision) & (np.abs(residuals) < config.clean_threshold))[0]
     neg_idx = np.where(mask & is_collision)[0]
     if len(high_err_idx) == 0 or len(clean_idx) < 2:
-        raise ValueError("support split lacks enough high-error or clean rows for FD-KV surgery")
+        raise _InsufficientFit("support split lacks enough high-error or clean rows for FD-KV surgery")
 
     clean_truths = true_logs[clean_idx]
     diffs = []
+    clean_by_id = {rows[i].record.uid: i for i in clean_idx}
     for idx in high_err_idx:
+        if matched_controls is not None:
+            for uid in matched_controls.get(rows[idx].record.uid, ()):
+                if uid not in clean_by_id:
+                    raise ValueError("registered clean control is outside the fitting partition")
+                diffs.append(outputs_all[idx] - outputs_all[clean_by_id[uid]])
+            continue
         t = true_logs[idx]
         cands = clean_idx[np.abs(clean_truths - t) < config.truth_gap]
         if len(cands) >= 2:
@@ -281,7 +297,7 @@ def fit_ffn_finite_difference_kv(
             for j in cands[nearest]:
                 diffs.append(outputs_all[idx] - outputs_all[j])
     if len(diffs) < config.rank:
-        raise ValueError("insufficient paired contrast differences to build orthonormal SVD basis")
+        raise _InsufficientFit("insufficient paired contrast differences to build orthonormal SVD basis")
     basis, _, _ = torch.linalg.svd(torch.stack(diffs).T, full_matrices=False)
     rank = min(config.rank, basis.shape[1])
     directions = basis[:, :rank]
@@ -297,7 +313,7 @@ def fit_ffn_finite_difference_kv(
     valid = fd_result.valid_samples.cpu().numpy()
     valid_indices = high_err_idx[valid]
     if len(valid_indices) == 0:
-        raise ValueError("no samples survived two-sided finite-difference curvature filtering")
+        raise _InsufficientFit("no samples survived two-sided finite-difference curvature filtering")
 
     k_edit = keys_all[valid_indices].T
     r_edit = fd_result.residual[:, valid].to(device=device, dtype=torch.float64)
@@ -357,7 +373,7 @@ def fit_head_kv(
     nocol_idx = np.where(mask & (~is_collision))[0]
     neg_idx = np.where(mask & is_collision)[0]
     if len(nocol_idx) == 0:
-        raise ValueError("support split lacks non-collision rows for head KV surgery")
+        raise _InsufficientFit("support split lacks non-collision rows for head KV surgery")
 
     abs_err = desired_all[nocol_idx].abs()
     if config.weight_mode == "uniform":
@@ -415,6 +431,22 @@ def fit_sequential_ffn_then_head(
     batch_size: int = 128,
 ) -> tuple[dict[str, Tensor], dict]:
     """Stage 1: FFN FD-KV -> merge -> recompute residual & Golden cov -> Stage 2: Head KV."""
+    results = _sequential_heads(
+        adapter, rows, collision_ids, golden_examples, golden_occurrences, ffn_config, {"head": head_config},
+        fit_mask=fit_mask, golden_cov_ffn=golden_cov_ffn, precomputed_ffn_state=precomputed_ffn_state,
+        batch_size=batch_size,
+    )
+    return results["head"]
+
+
+@torch.no_grad()
+def _sequential_heads(adapter, rows, collision_ids, golden_examples, golden_occurrences, ffn_config,
+                      head_configs, *, fit_mask=None, golden_cov_ffn=None, precomputed_ffn_state=None,
+                      matched_controls=None, batch_size=96):
+    head_layers = {cfg.layer for cfg in head_configs.values()}
+    if len(head_layers) != 1:
+        raise ValueError("sequential heads must target the same final layer")
+    head_layer, = head_layers
     if golden_cov_ffn is None:
         golden_cov_ffn, _ = golden_uncentered_covariance(
             adapter, golden_examples, golden_occurrences, ffn_config.layer,
@@ -422,25 +454,25 @@ def fit_sequential_ffn_then_head(
         )
     delta_ffn, meta_ffn = fit_ffn_finite_difference_kv(
         adapter, rows, collision_ids, golden_cov_ffn, ffn_config,
-        fit_mask=fit_mask, head_layer=head_config.layer,
-        batch_size=batch_size, precomputed_state=precomputed_ffn_state,
+        fit_mask=fit_mask, head_layer=head_layer, batch_size=batch_size,
+        precomputed_state=precomputed_ffn_state, matched_controls=matched_controls,
     )
+    results = {}
     try:
         adapter.apply_delta(ffn_config.layer, delta_ffn)
-        updated_golden_cov_head, _ = golden_uncentered_covariance(
-            adapter, golden_examples, golden_occurrences, head_config.layer,
-            token_mode="first", batch_size=batch_size,
+        updated_cov, _ = golden_uncentered_covariance(
+            adapter, golden_examples, golden_occurrences, head_layer, batch_size=batch_size,
         )
-        delta_head, meta_head = fit_head_kv(
-            adapter, rows, collision_ids, updated_golden_cov_head, head_config,
-            fit_mask=fit_mask, batch_size=batch_size,
-        )
+        updated_head = capture_layer_state(adapter, [r.example for r in rows], (head_layer,),
+                                           head_layer=head_layer, batch_size=batch_size)
+        for name, cfg in head_configs.items():
+            delta, meta = fit_head_kv(adapter, rows, collision_ids, updated_cov, cfg,
+                                      precomputed_state=updated_head, fit_mask=fit_mask, batch_size=batch_size)
+            results[name] = ({ffn_config.layer: delta_ffn, head_layer: delta},
+                             {"stage1_ffn": meta_ffn, "stage2_head": meta})
     finally:
         adapter.rollback()
-    return {ffn_config.layer: delta_ffn, head_config.layer: delta_head}, {
-        "stage1_ffn": meta_ffn,
-        "stage2_head": meta_head,
-    }
+    return results
 
 
 def factorize_lowrank_patch(deltas: dict[str, Tensor], *, max_rank: int = 16) -> tuple[dict, bytes]:
@@ -462,10 +494,22 @@ def factorize_lowrank_patch(deltas: dict[str, Tensor], *, max_rank: int = 16) ->
     return payload, raw
 
 
-def save_lowrank_patch(path: Path, deltas: dict[str, Tensor], *, max_rank: int = 16) -> dict:
+def save_lowrank_patch(path: Path, deltas: dict[str, Tensor], *, max_rank: int = 16,
+                       immutable: bool = False) -> dict:
     payload, raw = factorize_lowrank_patch(deltas, max_rank=max_rank)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(raw)
+    if immutable:
+        with NamedTemporaryFile(dir=path.parent) as stage:
+            stage.write(raw)
+            stage.flush()
+            os.fsync(stage.fileno())
+            try:
+                os.link(stage.name, path)
+            except FileExistsError:
+                if path.is_symlink() or path.read_bytes() != raw:
+                    raise ValueError("existing candidate differs from the refitted patch")
+    else:
+        path.write_bytes(raw)
     return {
         "file": path.name,
         "bytes": len(raw),
@@ -490,6 +534,7 @@ def run_dev_honest_diagnostics(
     rows: list[SupportRow],
     *,
     extra_clusters: dict[str, list[str]] | None = None,
+    paired_evidence=None,
     min_control_coverage: float = 0.80,
     min_directional_coherence: float = 0.15,
     head_layer: str = DEFAULT_HEAD_LAYER,
@@ -543,6 +588,14 @@ def run_dev_honest_diagnostics(
         return preds
 
     reports = {}
+    if paired_evidence is not None:
+        for name, members in (extra_clusters or {}).items():
+            diagnostic = _diagnose(name, members, paired_evidence, activations, (), None,
+                                   min_control_coverage=min_control_coverage,
+                                   min_directional_coherence=min_directional_coherence,
+                                   shared_shift_layers=shared_layers, restore_shared_shift=restore_shared_shift)
+            reports[name] = diagnostic.as_report()
+        return reports
     for diag in diagnose_clusters(
         records, by_uid, activations,
         alignment_layout_by_uid=layouts,
@@ -606,30 +659,38 @@ def evaluate_support_5fold_cv(
             token_mode="first", batch_size=batch_size,
         )
 
-    fold_reports = []
+    fold_reports, skipped_folds = [], []
     for f in range(5):
         fit_mask = folds != f
         held_mask = folds == f
-        if kind == "ffn":
-            delta, _ = fit_ffn_finite_difference_kv(
-                adapter, rows, collision_ids, gold_cov_ffn, ffn_cfg,
-                fit_mask=fit_mask, head_layer=head_layer, batch_size=batch_size, precomputed_state=base_state,
-            )
-            deltas = {ffn_cfg.layer: delta}
-        elif kind == "head":
-            delta, _ = fit_head_kv(
-                adapter, rows, collision_ids, gold_cov_head, head_cfg,
-                fit_mask=fit_mask, batch_size=batch_size, precomputed_state=base_state,
-            )
-            deltas = {head_cfg.layer: delta}
-        elif kind == "sequential":
-            deltas, _ = fit_sequential_ffn_then_head(
-                adapter, rows, collision_ids, golden_examples, golden_occurrences,
-                ffn_cfg, head_cfg, fit_mask=fit_mask,
-                golden_cov_ffn=gold_cov_ffn, precomputed_ffn_state=base_state, batch_size=batch_size,
-            )
-        else:
-            raise ValueError(f"unknown surgery kind: {kind}")
+        if not held_mask.any() or not fit_mask.any():
+            skipped_folds.append({"fold": f, "held_rows": int(held_mask.sum()), "reason": "empty_partition"})
+            continue
+        try:
+            if kind == "ffn":
+                delta, _ = fit_ffn_finite_difference_kv(
+                    adapter, rows, collision_ids, gold_cov_ffn, ffn_cfg,
+                    fit_mask=fit_mask, head_layer=head_layer, batch_size=batch_size, precomputed_state=base_state,
+                )
+                deltas = {ffn_cfg.layer: delta}
+            elif kind == "head":
+                delta, _ = fit_head_kv(
+                    adapter, rows, collision_ids, gold_cov_head, head_cfg,
+                    fit_mask=fit_mask, batch_size=batch_size, precomputed_state=base_state,
+                )
+                deltas = {head_cfg.layer: delta}
+            elif kind == "sequential":
+                deltas, _ = fit_sequential_ffn_then_head(
+                    adapter, rows, collision_ids, golden_examples, golden_occurrences,
+                    ffn_cfg, head_cfg, fit_mask=fit_mask,
+                    golden_cov_ffn=gold_cov_ffn, precomputed_ffn_state=base_state, batch_size=batch_size,
+                )
+            else:
+                raise ValueError(f"unknown surgery kind: {kind}")
+
+        except _InsufficientFit as exc:
+            skipped_folds.append({"fold": f, "held_rows": int(held_mask.sum()), "reason": str(exc)})
+            continue
 
         held_indices = np.where(held_mask)[0]
         held_examples = [examples[i] for i in held_indices]
@@ -676,12 +737,160 @@ def evaluate_support_5fold_cv(
     )
     return {
         "folds": fold_reports,
+        "evaluated_folds": len(fold_reports),
+        "skipped_folds": skipped_folds,
         "all_p99_wins": sum(1 for r in all_ratios if r < 1.0),
         "pos_p99_wins": pos_wins,
         "und_p99_wins": und_wins,
-        "all_p99_geom_ratio": float(np.exp(np.mean(np.log(all_ratios)))),
-        "max_clean_p99": max(row["clean_p99_candidate"] for row in fold_reports if row["clean_p99_candidate"] is not None),
+        "all_p99_geom_ratio": float(np.exp(np.mean(np.log(all_ratios)))) if all_ratios else None,
+        "max_clean_p99": max((r["clean_p99_candidate"] for r in fold_reports if r["clean_p99_candidate"] is not None), default=None),
     }
+
+
+class _SameDatabaseSupport(_SupportEvidence):
+    """Support-wide collision checks; clean pairs must share the complete PRICE structure."""
+
+    def __init__(self, rows, scores):
+        super().__init__([r.record for r in rows], scores, {r.record.uid: r.layout for r in rows})
+        check_collision = super().collides
+        self.collisions = {uid for uid in self.records if check_collision(uid)}
+        self.clean_by_structure = defaultdict(list)
+        for row in self.clean:
+            if row.uid not in self.collisions:
+                self.clean_by_structure[self.structure[row.uid]].append((row.true_log_card, row.uid))
+
+    def collides(self, uid):
+        return uid in self.collisions
+
+    def controls(self, uid):
+        truth = self.records[uid].true_log_card
+        ordered = self.clean_by_structure[self.structure[uid]]
+        # Only the two closest neighbours on each side can enter the nearest pair.
+        cut = bisect_left(ordered, (truth, ""))
+        close = [x for x in ordered[max(0, cut-2):cut+2] if abs(x[0]-truth) < 0.5]
+        return [self.records[sid] for _, sid in sorted(close, key=lambda x: (abs(x[0]-truth), x[1]))[:2]]
+
+
+def _balanced_support(rows, evidence):
+    bins = {f"{sign}_{depth}": defaultdict(list) for sign in ("over", "under")
+            for depth in ("join3orless", "join4plus")}
+    counts = {name: {"high_error": 0, "colliding": 0, "matched_noncollision": 0} for name in bins}
+    pairs = {}
+    by_uid = {r.record.uid: r for r in rows}
+    for uid, err in evidence.error.items():
+        if abs(err) <= 2.0:
+            continue
+        row = by_uid[uid]
+        group = ("over" if err > 0 else "under") + ("_join3orless" if row.record.num_joins <= 3 else "_join4plus")
+        count = counts[group]
+        count["high_error"] += 1
+        if evidence.collides(uid):
+            count["colliding"] += 1
+            continue
+        matches = evidence.controls(uid)
+        if len(matches) == 2:
+            pairs[uid] = tuple(r.uid for r in matches)
+            bins[group][evidence.structure[uid]].append(uid)
+            count["matched_noncollision"] += 1
+    per_group = min(128, *(v["matched_noncollision"] for v in counts.values()))
+    groups = {}
+    for name, structures in bins.items():
+        # Round-robin across join/filter/layout strata; hash ordering is independent of residual magnitude.
+        strata = []
+        for structure in sorted(structures):
+            def order(uid):
+                return sha256(("same-db-direction-v1\0" + uid).encode()).digest(), uid
+            strata.append(sorted(structures[structure], key=order))
+        ordered = []
+        for level in range(max((len(s) for s in strata), default=0)):
+            ordered.extend(s[level] for s in strata if level < len(s))
+            if len(ordered) >= per_group:
+                break
+        groups[name] = ordered[:per_group]
+        counts[name]["selected"] = len(groups[name])
+    chosen = {u for group in groups.values() for u in group}
+    selected_pairs = {uid: pairs[uid] for uid in chosen}
+    controls = {c for pair in selected_pairs.values() for c in pair}
+    return [by_uid[u] for u in sorted(chosen | controls)], selected_pairs, groups, counts
+
+
+@torch.no_grad()
+def fit_same_db_development(adapter, support_rows, golden_examples, golden_occurrences, *, output, batch_size=96):
+    """Fit fixed two-layer development candidates using only support and unlabelled Golden inputs."""
+    source = support_rows.values() if isinstance(support_rows, Mapping) else support_rows
+    rows = sorted((r for r in source if r.table_count >= 2), key=lambda r: r.statement_id)
+    golden_examples, occurrences = tuple(golden_examples), tuple(golden_occurrences)
+    if (not rows or len({r.database for r in rows}) != 1 or len({r.statement_id for r in rows}) != len(rows)
+            or len({r.record.uid for r in rows}) != len(rows) or type(batch_size) is not int or batch_size < 1
+            or not golden_examples or len(golden_examples) != len(occurrences)
+            or any(isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1 for n in occurrences)):
+        raise ValueError("expected unique same-database support, all weighted Golden rows and a positive batch size")
+    ffn = FFNKVConfig(layer=DEFAULT_FFN_LAYER)
+    heads = {"sequential_ffn_then_head_weighted": HeadKVConfig(layer=DEFAULT_HEAD_LAYER),
+             "sequential_ffn_then_head_underboost": HeadKVConfig(layer=DEFAULT_HEAD_LAYER,
+                  weight_mode="underestimate_boosted", lam=10.0, mu_rel=10.0)}
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    if isinstance(adapter, PRICEAdapter) and adapter._clean_weights:
+        raise ValueError("development fitting requires the original unedited adapter")
+    targets = adapter.get_surgical_targets()
+    originals = {name: targets[name].weight.detach().clone() for name in (ffn.layer, DEFAULT_HEAD_LAYER)}
+    cov, golden_count = golden_uncentered_covariance(adapter, golden_examples, occurrences, ffn.layer,
+                                                     batch_size=batch_size)
+    state = capture_layer_state(adapter, [r.example for r in rows], (ffn.layer,), head_layer=DEFAULT_HEAD_LAYER,
+                                batch_size=batch_size)
+    scores = {r.record.uid: float(v) for r, v in zip(rows, state["_log_pred"], strict=True)}
+    evidence = _SameDatabaseSupport(rows, scores)
+    balanced, pairs, members, profile = _balanced_support(rows, evidence)
+    collision_ids = {r.statement_id for r in rows if evidence.collides(r.record.uid)}
+    diagnoses = {}
+    if balanced:
+        diagnoses = run_dev_honest_diagnostics(adapter, balanced, extra_clusters=members, paired_evidence=evidence,
+                                              head_layer=DEFAULT_HEAD_LAYER, batch_size=batch_size)
+    blockers = []
+    for group, count in profile.items():
+        if not count["selected"]:
+            blockers.append(f"{group}: no balanced paired targets")
+        if count["high_error"] and count["colliding"] / count["high_error"] > 0.25:
+            blockers.append(f"{group}: support collision fraction exceeds 0.25")
+        if group in diagnoses and diagnoses[group]["decision"] != "GO":
+            blockers.append(f"{group}: {diagnoses[group]['reason_code']}")
+    fit_report = {"patches": {}, "skipped": {},
+                  "diagnostics": {"support_rows": len(rows), "golden_unique_examples": len(golden_examples),
+                    "golden_occurrences": golden_count, "collision_rows": len(collision_ids),
+                    "support_groups": profile, "balanced_clean_rows": len(balanced)-len(pairs),
+                    "matched_target_rows": len(pairs), "balanced_control_pairs": 2*len(pairs),
+                    "group_diagnoses": diagnoses, "balanced_blockers": blockers,
+                    "criteria": {"abs_error_gt": 2.0, "clean_abs_error_lt": 0.3, "clean_truth_log_gap_lt": 0.5,
+                                 "collision_rule": "same join/filter/layout; mean aligned L1 <0.03 and log truth gap >2",
+                                 "balance": "equal counts in four sign/depth groups, at most 128 per group, round robin across structures",
+                                 "clean_pair": "two distinct correct controls in the same join/filter/layout",
+                                 "original_controls": "full support without direction screening; collision endpoints are anchors",
+                                 "directional_coherence_min": 0.15, "E5_min": 0.45, "shared_shift_restoration_min": 0.30},
+                    "interpretation": "Support diagnostics only; development candidates need held-out native judging."}}
+    try:
+        for prefix, cohort in (("", rows), ("balanced_", balanced)):
+            if prefix and blockers:
+                fit_report["skipped"].update({prefix+name: list(blockers) for name in heads})
+                continue
+            try:
+                fitted = _sequential_heads(adapter, cohort, collision_ids, golden_examples, occurrences,
+                            ffn, heads, matched_controls=pairs if prefix else None, golden_cov_ffn=cov,
+                            precomputed_ffn_state=None if prefix else state, batch_size=batch_size)
+            except _InsufficientFit as exc:
+                fit_report["skipped"].update({prefix+name: [str(exc)] for name in heads})
+                continue
+            for name, (deltas, meta) in fitted.items():
+                arm = prefix + name
+                receipt = save_lowrank_patch(output / f"{arm}.pt", deltas, immutable=True)
+                receipt.update(fit_meta=meta, support_mode="matched_balanced" if prefix else "full_support_development_control")
+                fit_report["patches"][arm] = receipt
+    finally:
+        adapter.rollback()
+        if any(not torch.equal(weight, targets[name].weight) for name, weight in originals.items()):
+            raise RuntimeError("development surgery failed to restore original weights")
+    fit_report["clean_weights_restored"] = True
+    return fit_report
 
 
 def _load_val_judge_diagnostic_rows(day1: Path, checkpoint: Path) -> list[SupportRow]:
@@ -774,9 +983,9 @@ def run_dev_verification(args) -> dict:
             fit.golden_examples, fit.golden_occurrences, spec, batch_size=args.batch_size,
         )
         print(
-            f"[5-fold CV] {name:38s} | wins=({cv_results[name]['all_p99_wins']}/5, "
-            f"pos={cv_results[name]['pos_p99_wins']}/5, und={cv_results[name]['und_p99_wins']}/5) "
-            f"| geom_ratio={cv_results[name]['all_p99_geom_ratio']:.4f}",
+            f"[support CV] {name:38s} | wins=({cv_results[name]['all_p99_wins']}/{cv_results[name]['evaluated_folds']}, "
+            f"pos={cv_results[name]['pos_p99_wins']}, und={cv_results[name]['und_p99_wins']}) "
+            f"| geom_ratio={cv_results[name]['all_p99_geom_ratio']}",
             flush=True,
         )
 
