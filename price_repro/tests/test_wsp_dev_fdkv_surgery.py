@@ -291,3 +291,90 @@ def test_cv_with_nonempty_test_partitions_and_no_clean_rows(monkeypatch):
     assert result["evaluated_folds"] == len({join_structure_fold(r.record.join_subgraph_sig) for r in high})
     assert result["all_p99_geom_ratio"] > 0 and result["max_clean_p99"] is None
     assert sum(f["held_rows"] for f in result["folds"]) == len(high)
+
+
+def test_exact_input_classes_use_native_shapes_bytes_order_and_effective_pg():
+    from types import SimpleNamespace
+    from price.data import Example
+    from wsp_card.runs.dev_fdkv_surgery import _exact_input_conflicts
+
+    hist = np.array([[0.1, 0.9], [0.8, 0.2]], dtype="f8")
+    table = [[1., 1., 1., 1.]]
+    # Two distinguishable raw float32 PG inputs can collapse to the same final fused value.
+    a = torch.tensor(10000., dtype=torch.float32)
+    b = torch.nextafter(a, torch.tensor(float("inf")))
+    pg = torch.tensor([a,b,a,a,a,a,80.], dtype=torch.float32)
+    fused = (pg.reshape(-1,1).log1p() + 1).reshape(-1).numpy()
+    assert a != b and fused[0].tobytes() == fused[1].tobytes()
+    def row(h, fs, n, truth):
+        return SimpleNamespace(example=Example((h, [], table, fs), n), truth=truth)
+    rows = [row(hist, [], a, 1), row(hist + 1e-12, [], b, 20), row(hist, [], a, 1),
+            row(hist[::-1].copy(), [], a, 1), row(hist, [[0.]*5], a, 1),
+            row(hist[::-1].copy(), [], a, 1), row(hist, [], 80., 1)]
+    keep, groups, conflicts = _exact_input_conflicts(rows, fused, bins=2)
+    assert keep.tolist() == [False, False, False, True, True, True, True]
+    assert (groups, conflicts) == (4,1)
+
+
+def test_offline_exact_control_runs_both_real_native_arms_on_independent_weights(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from hashlib import sha256
+    from price.data import Example
+    from price.model import PRICE, ModelConfig
+    from wsp_card.adapters.price_adapter import PRICEAdapter
+    from wsp_card.core.subquery_data import SubQueryRecord
+    from wsp_card.runs import dev_fdkv_surgery as surgery
+    from wsp_card.runs.gate1_data import SupportRow
+
+    layer = "filter_encoder.blocks.0.feed_forward.net.2"
+    monkeypatch.setattr(surgery, "DEFAULT_FFN_LAYER", layer)
+    with torch.random.fork_rng():
+        torch.manual_seed(3204)
+        model = PRICE(ModelConfig.tiny(bins=4))
+    # PG provides a controlled baseline signal, with a real nonzero path from the FFN.
+    with torch.no_grad():
+        model.final_linear1.weight.zero_()
+        model.final_linear1.bias.zero_()
+        model.final_linear1.weight[0,1] = 1.0
+        model.final_linear1.weight[1,0] = 1.0
+        model.final_linear1.bias[1] = 2.0
+        model.final_linear2.weight.zero_()
+        model.final_linear2.weight[0,:2] = torch.tensor([1.0, .1])
+        model.final_linear2.bias.fill_(-.2)
+    adapter = PRICEAdapter(model)
+    rng = np.random.default_rng(1565)
+    rows = []
+    for idx in range(44):
+        truth = 60 + idx % 8
+        pg = truth * 18 if idx < 8 else truth/18 if idx<16 else truth
+        if idx == 43:
+            truth = 0
+        features = (rng.random((2,4)), rng.random((2,4)),
+                    np.array([[2.,.8,.8,.8],[3.,.5,.5,.5]]), rng.random((1,7)))
+        ex = Example(features,pg)
+        uid = f"source-{idx}"
+        record = SubQueryRecord(uid,uid,"0","structure","filters",1,1,math.log(max(truth,1)),np.array([.5]),ex)
+        rows.append(SupportRow(uid, "demo", record, ex, "layout", truth, float(pg), float(pg), 100_000, 2))
+    repeated=rows[40]
+    rows.extend([replace(repeated,statement_id="exact-conflict",truth=0,
+                         record=replace(repeated.record,uid="exact-conflict",true_log_card=0.)),
+                 replace(repeated,statement_id="exact-duplicate",record=replace(repeated.record,uid="exact-duplicate"))])
+    before = {n:p.detach().clone() for n,p in model.named_parameters()}
+    def prohibit_live_apply(*args, **kwargs):
+        raise AssertionError("original adapter was edited")
+    monkeypatch.setattr(adapter,"apply_delta",prohibit_live_apply)
+    result = surgery.fit_isolated_exact_input_control(adapter, rows, [r.example for r in rows[18:22]],
+                                                       [1,2,3,4],output=tmp_path,batch_size=8)
+    assert result["production_merges"] == 0 and result["deployment_eligible"] is False
+    assert result["clean_weights_restored"] and all(torch.equal(p,before[n]) for n,p in model.named_parameters())
+    assert result["diagnostics"]["conflicting_classes"] == 1
+    cut = result["diagnostics"]["cohorts"]
+    assert cut["source"]["all"]["total"] == 46 and cut["excluded"]["all"]["total"] == 3
+    assert cut["fit"]["zero_truth"]["total"] == 1 and cut["fit"]["all"]["total"] == 43
+    assert cut["fit"]["positive_truth"]["over_log_gt_2"] == cut["fit"]["positive_truth"]["under_log_lt_minus_2"] == 8
+    assert result["diagnostics"]["golden_occurrences"] == 10 and not result["skipped"]
+    assert set(result["patches"]) == {"isolated_exact_input_sequential_ffn_then_head_weighted",
+                                      "isolated_exact_input_sequential_ffn_then_head_underboost"}
+    for receipt in result["patches"].values():
+        path = tmp_path / receipt["file"]
+        assert sha256(path.read_bytes()).hexdigest() == receipt["sha256"] and set(surgery.load_lowrank_patch(path)) == {layer,"final_linear2"}

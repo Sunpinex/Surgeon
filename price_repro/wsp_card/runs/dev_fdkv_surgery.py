@@ -893,6 +893,128 @@ def fit_same_db_development(adapter, support_rows, golden_examples, golden_occur
     return fit_report
 
 
+def _exact_input_conflicts(rows, native_pg, bins):
+    """Partition by exact unpadded float32 tensors and the observed PG fusion channel.
+
+    A tuple of shapes and immutable bytes is the dictionary key. Python verifies
+    the entire tuple on hash collisions; no digest is accepted as input identity.
+    Keep all original observations of a consistent class at their original weight.
+    """
+    from price.data import collate
+
+    classes, memberships, ambiguous = {}, [], set()
+    for row, pg in zip(rows, native_pg, strict=True):
+        tokens = collate((row.example,), bins)[:4]
+        key = tuple((tuple(t.shape[1:]), t.contiguous().numpy().tobytes()) for t in tokens) + (pg.tobytes(),)
+        group = classes.get(key)
+        if group is None:
+            group = (len(classes), row.truth)
+            classes[key] = group
+        group_id, first_truth = group
+        memberships.append(group_id)
+        if row.truth != first_truth:
+            ambiguous.add(group_id)
+    return np.array([x not in ambiguous for x in memberships], dtype=bool), len(classes), len(ambiguous)
+
+
+def _exact_residual_counts(truth, errors, mask):
+    result = {}
+    for label, selected in (("all", mask), ("zero_truth", mask & (truth == 0)), ("positive_truth", mask & (truth > 0))):
+        e = errors[selected]
+        result[label] = {"total": int(len(e)), "over_log_gt_2": int((e > 2).sum()),
+                         "under_log_lt_minus_2": int((e < -2).sum()), "clean_abs_log_lt_0_3": int((np.abs(e) < 0.3).sum())}
+    return result
+
+
+@torch.no_grad()
+def fit_isolated_exact_input_control(adapter, support_rows, golden_examples, golden_occurrences, *,
+                                     output, batch_size=96):
+    """Offline ablation on a private native PRICE clone; no gated method or deployment state is updated."""
+    from copy import deepcopy
+    from price.model import PRICE
+
+    if type(adapter) is not PRICEAdapter or type(adapter.model) is not PRICE or adapter._clean_weights:
+        raise ValueError("isolated control requires an unedited native PRICE adapter")
+    if (any(m.training for m in adapter.model.modules())
+            or any(p.dtype != torch.float32 for p in adapter.model.parameters())
+            or torch.is_autocast_enabled(adapter.device.type)):
+        raise ValueError("isolated control requires native eval-mode float32 inference")
+    source = support_rows.values() if isinstance(support_rows, Mapping) else support_rows
+    rows = sorted((r for r in source if r.table_count >= 2), key=lambda r: r.statement_id)
+    golden, occurrences = tuple(golden_examples), tuple(golden_occurrences)
+    if (not rows or not golden or len(occurrences) != len(golden) or type(batch_size) is not int or batch_size < 1
+            or any(isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1 for n in occurrences)
+            or len({r.database for r in rows}) != 1 or len({r.statement_id for r in rows}) != len(rows)
+            or any(isinstance(r.truth, bool) or not isinstance(r.truth, (int, np.integer)) or r.truth < 0
+                   or not math.isclose(r.record.true_log_card, math.log(max(1, r.truth)), abs_tol=1e-12, rel_tol=0)
+                   for r in rows)):
+        raise ValueError("invalid support evidence, Golden weights or batch size for isolated control")
+    clone = PRICEAdapter(deepcopy(adapter.model))
+    if any(a.data_ptr() == b.data_ptr() for a,b in zip(adapter.model.parameters(), clone.model.parameters(), strict=True)):
+        raise RuntimeError("model clone shares weight storage with its source")
+    ffn = FFNKVConfig(layer=DEFAULT_FFN_LAYER)
+    prefix = "isolated_exact_input_sequential_ffn_then_head_"
+    heads = {prefix+"weighted": HeadKVConfig(layer=DEFAULT_HEAD_LAYER, weight_mode="high_error_weighted"),
+             prefix+"underboost": HeadKVConfig(layer=DEFAULT_HEAD_LAYER, weight_mode="underestimate_boosted",
+                                                lam=10.0, mu_rel=10.0)}
+    # Read the bytes actually consumed by the model -- including its +1 shift,
+    # device kernel and float32 rounding -- in the same batch as the baseline.
+    pg_pieces = []
+
+    def observe_pg(_module, inputs):
+        fused, = inputs
+        if fused.dtype != torch.float32 or fused.ndim != 2 or fused.shape[1] != 3:
+            raise ValueError("PRICE fusion input differs from its registered float32 layout")
+        pg_pieces.append(fused[:, 1].detach().to("cpu", copy=True).contiguous().numpy())
+
+    hook = clone.model.final_linear1.register_forward_pre_hook(observe_pg)
+    try:
+        state = capture_layer_state(clone, [r.example for r in rows], (ffn.layer,),
+                                    head_layer=DEFAULT_HEAD_LAYER, batch_size=batch_size)
+    finally:
+        hook.remove()
+    keep, nclasses, conflicts = _exact_input_conflicts(rows, np.concatenate(pg_pieces), clone.model.config.bins)
+    truths = np.asarray([r.truth for r in rows])
+    errors = state["_log_pred"] - np.array([r.record.true_log_card for r in rows])
+    reports = {"scope": "isolated offline exact-input ablation; zero production merges",
+               "deployment_eligible": False, "production_merges": 0, "patches": {}, "skipped": {},
+               "diagnostics": {"identity": "ordered four unpadded float32 token matrices with exact shapes and bytes, "
+                    "followed by the actual float32 PG channel entering final_linear1; token lengths determine the full valid mask",
+                    "truth_policy": "retain zero and positive exact truths; remove every member of every conflicting class",
+                    "thresholds": {"high_abs_log_gt": 2.0, "clean_abs_log_lt": .3},
+                    "exact_input_classes": nclasses, "conflicting_classes": conflicts,
+                    "cohorts": {"source": _exact_residual_counts(truths, errors, np.ones_like(keep)),
+                                "excluded": _exact_residual_counts(truths, errors, ~keep),
+                                "fit": _exact_residual_counts(truths, errors, keep)},
+                    "golden_unique_examples": len(golden), "golden_occurrences": int(sum(occurrences))}}
+    eligible = [r for r, kept in zip(rows,keep,strict=True) if kept]
+    try:
+        if not eligible:
+            raise _InsufficientFit("every support row belongs to a conflicting exact input class")
+        # Excluded rows never enter the basis, residuals, keys, head or anchors.
+        # Reuse cached baseline captures; both heads share the FD stage and all Golden covariances.
+        indexes = torch.from_numpy(np.flatnonzero(keep))
+        state["_log_pred"] = state["_log_pred"][keep]
+        for name in (ffn.layer, DEFAULT_HEAD_LAYER):
+            state[name] = {k: (t.index_select(0, indexes) if t is not None else None)
+                           for k,t in state[name].items()}
+        fitted = _sequential_heads(clone, eligible, set(), golden, occurrences, ffn, heads,
+                                   precomputed_ffn_state=state, batch_size=batch_size)
+        for arm, (deltas, meta) in fitted.items():
+            receipt = save_lowrank_patch(Path(output) / (arm+".pt"), deltas, immutable=True)
+            receipt.update(fit_meta=meta, support_mode="isolated_exact_input_offline_control",
+                           deployment_eligible=False)
+            reports["patches"][arm] = receipt
+    except _InsufficientFit as exc:
+        reports["skipped"] = {arm:[str(exc)] for arm in heads}
+    finally:
+        clone.rollback()
+        if any(not torch.equal(a,b) for a,b in zip(adapter.model.parameters(),clone.model.parameters(),strict=True)):
+            raise RuntimeError("isolated clone did not restore the unchanged source weights")
+    reports["clean_weights_restored"] = True
+    return reports
+
+
 def _load_val_judge_diagnostic_rows(day1: Path, checkpoint: Path) -> list[SupportRow]:
     formal, manifest, _, _ = _manifest(day1, checkpoint, None)
     stats = _stats(day1, manifest, ("baseball",))

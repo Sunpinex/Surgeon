@@ -11,6 +11,7 @@ from math import exp, isfinite, log, prod
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import random
 from tempfile import TemporaryDirectory
@@ -44,6 +45,13 @@ PRE_SUMMARY = '3e2c78e30180584dbf8c732d9e018874b685b54cd799678868d742cde05e858f'
 REPRO_SHA = '49b91ebef4f3610ef06dbe8a624f1cb0d83b7c98787da68317317a9fa1f932d9'
 GOLDEN_MAX_Q = exp(.3)
 GOLDEN_POOL = 18000
+ISOLATED_REFERENCE_SHA = '87404b7f9949ef7ff7c407d47b1d4aed52651f130303a3781a579d732af51cb2'
+ISOLATED_DESIGN_SHA = '3397d10138c64abf557220c6a0a54b05dc12d7a904ea5e875a582220713dc9f4'
+ISOLATED_ROLE_RECEIPTS = {
+    'support': '1bccc211ae02f597ef2c94cd833919555587f2280f87fb9a26148a3a688ac8c1',
+    'val_judge': '79655f82d8d2a87a77a54cc6cefa9ac1fd52d3328ffdad468aa7663795295627',
+    'golden': 'f411b27631d2bb3f32d963b237fb8d5cfe7ea64e476def6441fe2af5f856fe44',
+}
 
 
 def _business_grid():
@@ -139,6 +147,70 @@ def register(profile='ticket-quantity'):
     elif profile != 'ticket-quantity':
         raise ValueError('unknown development workload')
     return policy
+
+
+def register_isolated(directory, reference):
+    """Bind a subsequent offline-only arm to an already measured cohort, without reading its outcomes."""
+    directory = directory.resolve(strict=True)
+    reference = reference.resolve(strict=True)
+    if directory == reference:
+        raise ValueError('isolated destination must be distinct from its reference')
+    ref_pin = ISOLATED_REFERENCE_SHA
+    design_pin = ISOLATED_DESIGN_SHA
+    gate1_data._check(reference/'registration.json', ref_pin)
+    gate1_data._check(directory/'experiment-design.json', design_pin)
+    policy = preflight._json(reference/'registration.json')
+    if policy['roles'] != list(ROLES) or policy.get('profile') != 'business-ranges':
+        raise ValueError('unexpected reference workload')
+    root = preflight.PROJECT / 'price_repro'
+    allowed = {'tools/wsp_same_db_export.py','wsp_card/runs/dev_fdkv_surgery.py'}
+    for name, previous in policy['sources'].items():
+        if name not in allowed:
+            gate1_data._check(root/name, previous)
+    policy['sources'] = {name:gate1_data._digest(root/name) for name in policy['sources']}
+    for f, previous in policy['inputs'].items():
+        gate1_data._check(Path(f),previous)
+    policy.update(isolated_offline=True, source_registration_sha256=ref_pin,
+                  source_data_directory=str(reference), locked_comparison_sha256=design_pin,
+                  methods='original PRICE and two isolated exact-input development controls; no deployment eligible')
+    policy['inputs'].update({str(reference/'registration.json'):ref_pin,
+                             str(directory/'experiment-design.json'):design_pin})
+    records = {}
+    for role in ROLES:
+        source = reference/role
+        gate1_data._check(source / 'receipt.json', ISOLATED_ROLE_RECEIPTS[role])
+        item = preflight._json(source/'receipt.json')
+        if item['role'] != role or item['development_registration_sha256'] != ref_pin or not item['quota_met']:
+            raise ValueError('reference cohort receipt or quota differs')
+        gate1_data._check(source/'evidence.sqlite',item['sqlite_sha256'])
+        records[role] = item
+        policy['inputs'][str(source/'receipt.json')] = gate1_data._digest(source/'receipt.json')
+    policy['paired_input_sha256'] = {role:item['sqlite_sha256'] for role,item in records.items()}
+    # All three copies are verified before the registration becomes visible.
+    with TemporaryDirectory(dir=directory,prefix='paired-data-') as tmp:
+        stage = Path(tmp)
+        pin = preflight._save(stage/'registration.json',policy)
+        for role,item in records.items():
+            dst = stage/role
+            dst.mkdir(mode=0o700)
+            shutil.copyfile(reference/role/'evidence.sqlite',dst/'evidence.sqlite')
+            os.chmod(dst/'evidence.sqlite',0o600)
+            gate1_data._check(dst/'evidence.sqlite',item['sqlite_sha256'])
+            preflight._save(dst/'receipt.json',dict(item, development_registration_sha256=pin,
+                          reference_registration_sha256=ref_pin, reference_sqlite_sha256=item['sqlite_sha256']))
+        for role in ROLES:
+            final = directory/role
+            if final.exists():
+                gate1_data._check(final/'evidence.sqlite',records[role]['sqlite_sha256'])
+                gate1_data._check(final/'receipt.json',gate1_data._digest(stage/role/'receipt.json'))
+            else:
+                (stage/role).rename(final)
+        reg = directory/'registration.json'
+        if reg.exists():
+            gate1_data._check(reg,pin)
+        else:
+            os.link(stage/'registration.json',reg)
+    return pin
 
 
 def _load(directory, pin):
@@ -262,6 +334,9 @@ def _private_db(directory, role, pin):
     receipt = preflight._json(directory / role / 'receipt.json')
     if receipt['development_registration_sha256'] != pin or receipt['role'] != role:
         raise ValueError('role source differs from registered scope')
+    registered = preflight._json(directory / 'registration.json')
+    if registered.get('isolated_offline') and receipt['sqlite_sha256'] != registered['paired_input_sha256'][role]:
+        raise ValueError('isolated role differs from reference data')
     path = directory / role / 'evidence.sqlite'
     gate1_data._check(path, receipt['sqlite_sha256'])
     return sqlite3.connect(path.resolve().as_uri()+'?mode=ro&immutable=1', uri=True)
@@ -275,6 +350,8 @@ def _schema(db):
 @torch.no_grad()
 def export_role(directory, pin, role):
     policy, plan = _load(directory, pin)
+    if policy.get('isolated_offline'):
+        raise ValueError('isolated runs reuse the registered paired data')
     if role not in ROLES:
         raise ValueError('development role required')
     final = directory / role
@@ -698,7 +775,7 @@ def _example(sql, pg, stats):
 
 @torch.no_grad()
 def fit(directory, pin):
-    _, plan = _load(directory, pin)
+    policy, plan = _load(directory, pin)
     stats = DatabaseStats.load(plan['statistics'])
     final = directory / 'fit'
     if final.exists():
@@ -726,8 +803,9 @@ def fit(directory, pin):
     with TemporaryDirectory(dir=directory, prefix='fit-') as tmp:
         stage = Path(tmp) / 'fit'
         stage.mkdir(mode=0o700)
-        result = dev_fdkv_surgery.fit_same_db_development(adapter, rows, tuple(golden)+imdb, (1,)*len(golden)+weights,
-                                                         output=stage, batch_size=96)
+        fit_method = (dev_fdkv_surgery.fit_isolated_exact_input_control if policy.get('isolated_offline')
+                      else dev_fdkv_surgery.fit_same_db_development)
+        result = fit_method(adapter, rows, tuple(golden)+imdb, (1,)*len(golden)+weights, output=stage, batch_size=96)
         result.update(development_registration_sha256=pin,
                       fit_inputs={r: gate1_data._digest(directory/r/'evidence.sqlite') for r in ('support','golden')},
                       support_join_statements=len(rows),
@@ -825,27 +903,40 @@ def score(directory, pin, arm):
               'evaluation_inputs':{r:gate1_data._digest(directory/r/'evidence.sqlite') for r in ('val_judge','golden')},
               'fit_receipt_sha256':gate1_data._digest(directory/'fit/report.json'),
               'official_checkpoint_sha256':preflight.WEIGHT_SHA, 'rollback_called':True}
+    if policy.get('isolated_offline'):
+        record.update(scope='isolated offline comparison', deployment_eligible=False,
+                      source_registration_sha256=policy['source_registration_sha256'])
     preflight._save(output, record)
     return record
 
 
 def summarize(directory, pin):
-    _load(directory, pin)
+    policy, _ = _load(directory, pin)
     roles = {r:preflight._json(directory/r/'receipt.json') for r in ROLES}
     trained = fit(directory, pin)
     results = {arm:preflight._json(directory/(arm+'.json')) for arm in ['price', *trained['patches']]}
     if any(r['development_registration_sha256'] != pin for r in [*roles.values(),*results.values()]):
         raise ValueError('mixture of experimental registrations')
-    return {'scope':'same-database development only', 'development_registration_sha256':pin,
+    report = {'scope':'same-database development only', 'development_registration_sha256':pin,
             'exports':roles, 'fit':trained, 'arms':results, 'all_export_quotas_met':all(v['quota_met'] for v in roles.values()),
             'full_native_coverage':all(all(group['p_error'] is not None for group in [r['val_judge']['root'],
              r['val_judge']['subquery'],r['golden_imdb'],r['golden_tpcds']]) for r in results.values())}
+    if policy.get('isolated_offline'):
+        paired = policy['paired_input_sha256']
+        if (any(roles[role]['sqlite_sha256'] != paired[role] for role in ROLES)
+                or any(r['evaluation_inputs'] != {k:paired[k] for k in ('val_judge','golden')} for r in results.values())
+                or trained['fit_inputs'] != {k:paired[k] for k in ('support','golden')}):
+            raise ValueError('isolated evidence does not match the registered comparison')
+        report.update(scope='isolated offline comparison', deployment_eligible=False, production_merges=0,
+                      source_registration_sha256=policy['source_registration_sha256'])
+    return report
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('command',choices=('register','export','fit','score','summarize'))
+    cli.add_argument('command',choices=('register','register-isolated','export','fit','score','summarize'))
     cli.add_argument('--directory',type=Path,required=True)
+    cli.add_argument('--reference', type=Path)
     cli.add_argument('--sha256')
     cli.add_argument('--role',choices=ROLES)
     cli.add_argument('--arm')
@@ -854,6 +945,11 @@ def main():
     args.directory = args.directory.resolve()
     if args.command == 'register':
         print(preflight._save(args.directory/'registration.json',register(args.profile)))
+        return
+    if args.command == 'register-isolated':
+        if args.reference is None:
+            cli.error('register-isolated needs --reference')
+        print(register_isolated(args.directory, args.reference))
         return
     if not args.sha256:
         cli.error('--sha256 is required for a registered run')

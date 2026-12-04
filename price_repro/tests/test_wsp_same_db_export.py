@@ -220,3 +220,126 @@ def test_business_count_preserves_exact_cents_nulls_join_masks_and_fractional_ce
         assert cx.execute(sql).fetchone() == (expected,)
         assert counter.count(parse_sql(sql, stats.schema)) == expected
     assert counter.metrics["fallback"] == 2
+
+
+@pytest.fixture
+def isolated_registration_case(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from tools import wsp_same_db_export as export
+
+    ref = tmp_path / "reference"
+    dst = tmp_path / "offline"
+    ref.mkdir()
+    dst.mkdir()
+    project = tmp_path / "project"
+    monkeypatch.setattr(export.preflight, "PROJECT", project)
+    sources = {}
+    for name in ("tools/wsp_same_db_export.py", "wsp_card/runs/dev_fdkv_surgery.py", "price/model.py"):
+        p = project / "price_repro" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("old " + name)
+        sources[name] = sha256(p.read_bytes()).hexdigest()
+        if name != "price/model.py":
+            p.write_text("new " + name)
+    checkpoint = tmp_path / "original-checkpoint"
+    checkpoint.write_bytes(b"same native weights")
+    ref_pin = export.preflight._save(ref / "registration.json", {
+        "roles": list(export.ROLES), "profile": "business-ranges", "sources": sources,
+        "inputs": {str(checkpoint): sha256(checkpoint.read_bytes()).hexdigest()}})
+    role_pins = {}
+    for role in export.ROLES:
+        folder = ref / role
+        folder.mkdir()
+        evidence = folder / "evidence.sqlite"
+        # Different real SQLite bytes per role, independent of any installed dataset.
+        with closing(sqlite3.connect(evidence)) as db:
+            db.execute("create table cohort(role text)")
+            db.execute("insert into cohort values (?)", (role,))
+            db.commit()
+        role_pins[role] = export.preflight._save(folder / "receipt.json", {
+            "role": role, "development_registration_sha256": ref_pin, "quota_met": True,
+            "sqlite_sha256": sha256(evidence.read_bytes()).hexdigest()})
+    design_pin = export.preflight._save(dst / "experiment-design.json", {
+        "scope": "offline diagnostic", "paired_development_registration_sha256": ref_pin})
+    monkeypatch.setattr(export, "ISOLATED_REFERENCE_SHA", ref_pin)
+    monkeypatch.setattr(export, "ISOLATED_DESIGN_SHA", design_pin)
+    monkeypatch.setattr(export, "ISOLATED_ROLE_RECEIPTS", role_pins.copy())
+    return export, ref, dst, sources
+
+
+def test_isolated_registration_recovers_a_partial_copy_and_is_idempotent(isolated_registration_case, monkeypatch):
+    from pathlib import Path
+    export, ref, dst, old_sources = isolated_registration_case
+    real_rename = Path.rename
+
+    def interrupt(src, dest):
+        if Path(dest) == dst / export.ROLES[1]:
+            raise OSError("simulated interruption after first role")
+        return real_rename(src, dest)
+
+    first_db = dst / export.ROLES[0] / "evidence.sqlite"
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt)
+        with pytest.raises(OSError, match="simulated interruption"):
+            export.register_isolated(dst, ref)
+    assert not (dst / "registration.json").exists() and first_db.is_file()
+    first_inode = first_db.stat().st_ino
+    pin = export.register_isolated(dst, ref)
+    assert first_db.stat().st_ino == first_inode
+    manifest = dst / "registration.json"
+    assert export.gate1_data._digest(manifest) == pin
+    policy = export.preflight._json(manifest)
+    assert policy["isolated_offline"] is True
+    assert policy["source_registration_sha256"] == export.ISOLATED_REFERENCE_SHA
+    assert policy["locked_comparison_sha256"] == export.ISOLATED_DESIGN_SHA
+    assert policy["sources"]["price/model.py"] == old_sources["price/model.py"]
+    for name in ("tools/wsp_same_db_export.py","wsp_card/runs/dev_fdkv_surgery.py"):
+        assert policy["sources"][name] == export.gate1_data._digest(export.preflight.PROJECT / "price_repro" / name)
+        assert policy["sources"][name] != old_sources[name]
+    for role in export.ROLES:
+        original = ref / role / "evidence.sqlite"
+        clone = dst / role / "evidence.sqlite"
+        receipt = export.preflight._json(dst / role / "receipt.json")
+        assert clone.read_bytes() == original.read_bytes() and not clone.samefile(original)
+        assert receipt["development_registration_sha256"] == pin
+        assert receipt["reference_registration_sha256"] == export.ISOLATED_REFERENCE_SHA
+        assert receipt["reference_sqlite_sha256"] == receipt["sqlite_sha256"] == policy["paired_input_sha256"][role]
+        assert policy["inputs"][str(ref / role / "receipt.json")] == export.ISOLATED_ROLE_RECEIPTS[role]
+    saved = manifest.read_bytes(), manifest.stat().st_ino
+    assert export.register_isolated(dst, ref) == pin
+    assert (manifest.read_bytes(), manifest.stat().st_ino) == saved and first_db.stat().st_ino == first_inode
+
+
+@pytest.mark.parametrize("filename", ["evidence.sqlite","receipt.json","registration.json"])
+def test_isolated_registration_rejects_tampered_existing_target(isolated_registration_case, filename):
+    export, ref, dst, _ = isolated_registration_case
+    export.register_isolated(dst, ref)
+    target = dst / filename if filename == "registration.json" else dst / "val_judge" / filename
+    corrupt = target.read_bytes() + b" "
+    target.write_bytes(corrupt)
+    with pytest.raises(ValueError):
+        export.register_isolated(dst, ref)
+    assert target.read_bytes() == corrupt
+
+
+@pytest.mark.parametrize("kind", ["source_evidence","evidence_plus_receipt","design","unapproved_source"])
+def test_isolated_registration_rejects_changed_inputs_before_publication(isolated_registration_case, kind):
+    import json
+    export, ref, dst, _ = isolated_registration_case
+    if kind in ("source_evidence","evidence_plus_receipt"):
+        db = ref / "golden" / "evidence.sqlite"
+        with closing(sqlite3.connect(db)) as cx:
+            cx.execute("insert into cohort values ('changed')")
+            cx.commit()
+        if kind == "evidence_plus_receipt":
+            source_receipt = ref / "golden" / "receipt.json"
+            changed = export.preflight._json(source_receipt)
+            changed["sqlite_sha256"] = export.gate1_data._digest(db)
+            source_receipt.write_text(json.dumps(changed))
+    else:
+        material = dst / "experiment-design.json" if kind == "design" else export.preflight.PROJECT / "price_repro/price/model.py"
+        material.write_bytes(material.read_bytes() + b" ")
+    with pytest.raises(ValueError):
+        export.register_isolated(dst, ref)
+    assert not (dst / "registration.json").exists()
+    assert not any((dst / role).exists() for role in export.ROLES)
