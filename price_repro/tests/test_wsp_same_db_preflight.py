@@ -233,3 +233,83 @@ def test_role_receipt_separates_parent_child_failures_and_full_batch_tail(tmp_pa
     assert set(receipt["batches"]) == {"support-0000.json", "support-0003.json"}
     for filename, digest in receipt["batches"].items():
         assert sha256((output / filename).read_bytes()).hexdigest() == digest
+
+
+def _batch_fixture(selected, tail, *, golden=False):
+    def totals(pairs):
+        expanded = [(root, child) for root, child, amount in pairs for _ in range(amount)]
+        qualified = sum(root == "replayed" and (golden or child == "replayed") for root, child in expanded)
+        return {"rows": len(expanded), "qualified": qualified,
+                "root": dict(Counter(root for root, _ in expanded)),
+                "child": dict(Counter(child for _, child in expanded))}
+
+    return {"binding": {}, "selected": totals(selected), "measured": totals(selected + tail),
+            "outcomes": {"selected": selected, "tail": tail}}
+
+
+@pytest.mark.parametrize(("selected", "tail", "golden", "remaining", "expected_rows"), [
+    ([["native_replay_refused", "replayed", 1], ["replayed", "replayed", 2]],
+     [["replayed", "unsupported_native", 2]], False, 2, 5),
+    ([["replayed", "unsupported_native", 3]], [], False, 2, 3),
+    ([["native_replay_refused", "not_required", 1], ["replayed", "not_required", 1]],
+     [["replayed", "not_required", 2]], True, 1, 4),
+])
+def test_validate_batch_accepts_exact_quota_and_exhausted_draws(selected, tail, golden, remaining, expected_rows):
+    payload = _batch_fixture(selected, tail, golden=golden)
+    preflight._validate_batch(payload, golden=golden, expected_rows=expected_rows, remaining=remaining)
+
+
+def test_validate_batch_rejects_false_pairing_even_when_marginal_counts_agree():
+    selected = [["replayed", "unsupported_native", 2], ["unsupported_native", "replayed", 2]]
+    payload = _batch_fixture(selected, [])
+    for scope in ("selected", "measured"):
+        payload[scope]["qualified"] = 2
+
+    with pytest.raises(ValueError):
+        preflight._validate_batch(payload, golden=False, expected_rows=4, remaining=2)
+
+
+@pytest.mark.parametrize("scope", ["selected", "measured"])
+@pytest.mark.parametrize("field", ["rows", "root", "child", "qualified"])
+def test_validate_batch_checks_every_reported_total(scope, field):
+    payload = _batch_fixture([["native_replay_refused", "replayed", 1], ["replayed", "replayed", 2]],
+                             [["replayed", "unsupported_native", 2]])
+    aggregate = payload[scope]
+    if field in ("root", "child"):
+        counts = aggregate[field]
+        counts["replayed"] -= 1
+        counts["unbounded_baseline"] = 1
+    else:
+        aggregate[field] -= 1
+
+    with pytest.raises(ValueError):
+        preflight._validate_batch(payload, golden=False, expected_rows=5, remaining=2)
+
+
+def test_validate_batch_rejects_tail_success_reported_as_selected():
+    payload = _batch_fixture([["replayed", "replayed", 1]], [["replayed", "replayed", 2]])
+    payload["selected"] = dict(payload["measured"])
+
+    with pytest.raises(ValueError):
+        preflight._validate_batch(payload, golden=False, expected_rows=3, remaining=1)
+
+
+def test_validate_batch_rejects_quota_overshoot_even_when_outcomes_match_aggregates():
+    payload = _batch_fixture([["replayed", "replayed", 3]], [])
+
+    with pytest.raises(ValueError):
+        preflight._validate_batch(payload, golden=False, expected_rows=3, remaining=2)
+
+
+def test_validate_batch_rejects_golden_child_replay_even_when_aggregates_agree():
+    payload = _batch_fixture([["replayed", "replayed", 1]], [], golden=True)
+
+    with pytest.raises(ValueError):
+        preflight._validate_batch(payload, golden=True, expected_rows=1, remaining=1)
+
+
+def test_validate_batch_rejects_truncation_before_quota_was_reached():
+    payload = _batch_fixture([["replayed", "replayed", 1]], [["replayed", "unsupported_native", 2]])
+
+    with pytest.raises(ValueError):
+        preflight._validate_batch(payload, golden=False, expected_rows=3, remaining=2)

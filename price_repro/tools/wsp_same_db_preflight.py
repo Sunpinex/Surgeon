@@ -11,9 +11,9 @@ import os
 from pathlib import Path
 import random
 import sys
+from types import SimpleNamespace
 
 import torch
-from types import SimpleNamespace
 
 from cardest_doctor.integration.audit_inputs import _semantic_key
 from price.sql import Column, Join, Predicate, Query, QueryError, parse_sql
@@ -88,8 +88,11 @@ def allocate_regions(counts, forbidden, quotas, *, frozen_exclusions=()):
 
     def constraint(coefficients, low, high):
         for column, value in coefficients:
-            rows.append(len(lower)); cols.append(column); values.append(value)
-        lower.append(low); upper.append(high)
+            rows.append(len(lower))
+            cols.append(column)
+            values.append(value)
+        lower.append(low)
+        upper.append(high)
 
     for t in tables:
         constraint(((x[r, t], 1) for r in quotas), 0, 1)
@@ -124,7 +127,10 @@ def _save(path, result):
     path = Path(path)
     payload = (json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + '\n').encode()
     with NamedTemporaryFile(dir=path.parent, prefix='.preflight-') as tmp:
-        tmp.write(payload); tmp.flush(); os.fsync(tmp.fileno()); os.link(tmp.name, path)
+        tmp.write(payload)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        os.link(tmp.name, path)
     return sha256(payload).hexdigest()
 
 
@@ -155,8 +161,13 @@ def inventory():
         if db == 'imdb':
             published = _json(day1 / 'source-capacity.json')
             path = PROJECT / 'price_repro' / published['source']
-            physical = set(_json(PROJECT / '.runtime/imdb_csv/manifest.json')['table_counts'])
-            source_pin = published['source_sha256']
+            imdb_audit = day1 / 'truth-imdb/shared-pg-native-capacity.json'
+            gate1_data._check(imdb_audit, signed['input_receipts']['imdb_finetune_candidate_capacity_sha256'])
+            imdb_binding = _json(imdb_audit)
+            physical_file = PROJECT / '.runtime/imdb_csv/manifest.json'
+            gate1_data._check(physical_file, imdb_binding['offline_truth_snapshot_sha256'])
+            physical = set(_json(physical_file)['table_counts'])
+            source_pin = imdb_binding['source_workload_sha256']
         else:
             path = day1 / 'input' / (db + '.sql')
             physical = {p.stem for p in (day1 / 'source-tables' / db).glob('*.csv')}
@@ -215,7 +226,7 @@ def register(inventory_path, stats_dir, runtime):
     for relative, pin in previous['sources'].items():
         gate1_data._check(PROJECT / 'price_repro' / relative, pin)
     old = _json(inventory_path)
-    if (set(old['snapshots']) != {'baseball', 'imdb', 'hockey'} or old['day6_precommit_sha256'] != DAY6_SHA
+    if (old != inventory() or set(old['snapshots']) != {'baseball', 'imdb', 'hockey'} or old['day6_precommit_sha256'] != DAY6_SHA
             or any(db['public_workload_allocation'] is not None for db in old['snapshots'].values())):
         raise ValueError('local inventory does not establish the prior eligibility check')
     files = [Path(inventory_path), stats_dir / 'receipt.json', stats_dir / 'stats.json',
@@ -236,7 +247,8 @@ def draws(plan, role):
     spec = plan['roles'][role]
     rng = random.Random(int.from_bytes(sha256(f"same-db-preflight:{plan['seed']}:{role}".encode()).digest(), 'big'))
     fact = spec['fact']
-    anchor = spec['ranges'][spec['anchor']]; amount = spec['ranges'][spec['quantity']]
+    anchor = spec['ranges'][spec['anchor']]
+    amount = spec['ranges'][spec['quantity']]
     anchors = rng.sample(range(int(anchor['min']) | 1, int(anchor['max']) + 1, 2), spec['maximum_draws'])
     for i, threshold in enumerate(anchors):
         edges = spec['edges'] if role == 'golden' or i % 2 else spec['edges'][:-1]
@@ -447,6 +459,42 @@ def _combine(parts):
             **{k: dict(sum((Counter(p[k]) for p in parts), Counter())) for k in ('root', 'child')}}
 
 
+
+def _outcomes(rows):
+    joint = Counter((row['root'], row['child']) for row in rows)
+    return [[root, child, count] for (root, child), count in sorted(joint.items())]
+
+
+def _validate_batch(payload, *, golden, expected_rows, remaining):
+    """Recompute paired success from joint statuses without retaining any query details."""
+    statuses = {'replayed', 'unsupported_native', 'unsupported_price_features', 'unbounded_baseline',
+                'unsupported_native_operator', 'native_replay_refused'}
+    child_statuses = {'not_required'} if golden else statuses | {'no_distinct_proper_child'}
+    if remaining < 1 or set(payload['outcomes']) != {'selected', 'tail'}:
+        raise ValueError('unexpected batch after quota or missing paired outcomes')
+    segments = {}
+    for name, outcomes in payload['outcomes'].items():
+        roots, children = Counter(), Counter()
+        qualified = 0
+        seen = set()
+        for root, child, count in outcomes:
+            if (root not in statuses or child not in child_statuses or (root, child) in seen or
+                    type(count) is not int or not 1 <= count <= expected_rows):
+                raise ValueError('invalid paired outcome')
+            seen.add((root, child))
+            roots[root] += count
+            children[child] += count
+            if root == 'replayed' and (golden or child == 'replayed'):
+                qualified += count
+        segments[name] = {'rows': sum(roots.values()), 'root': dict(roots), 'child': dict(children),
+                          'qualified': qualified}
+    selected = segments['selected']
+    measured = _combine(segments.values())
+    if (selected != payload['selected'] or measured != payload['measured'] or measured['rows'] != expected_rows
+            or selected['rows'] < 1 or selected['qualified'] > remaining
+            or (segments['tail']['rows'] and selected['qualified'] != remaining)):
+        raise ValueError('paired evidence does not reproduce the selected prefix, measured totals or quota')
+
 def run_role(path, pin, role, output):
     """Use only aggregate, registration-bound progress; each completed batch is atomic."""
     from cardest_doctor.framework.pilot_client import PilotClient
@@ -475,6 +523,7 @@ def run_role(path, pin, role, output):
             group = roots[start:start+batch]
             draw_pin = sha256(json.dumps(group, separators=(',', ':')).encode()).hexdigest()
             binding = {'registration_sha256': pin, 'role': role, 'first_index': start, 'draws_sha256': draw_pin}
+            needed = spec['quota'] - sum(p['selected']['qualified'] for p in parts)
             if part.exists():
                 payload = _json(part)
                 if payload['binding'] != binding:
@@ -493,7 +542,6 @@ def run_role(path, pin, role, output):
                                 any(p.column == anchor and p in child.filters for p in root.filters)):
                             raise ValueError('a standalone child lost its unique registered fact predicate')
                 # Record all queries actually run, even in the final partially used batch.
-                needed = spec['quota'] - sum(p['selected']['qualified'] for p in parts)
                 end, accepted = 0, 0
                 for row in rows:
                     end += 1
@@ -501,15 +549,17 @@ def run_role(path, pin, role, output):
                     if accepted == needed:
                         break
                 payload = {'binding': binding, 'measured': _counts(rows, role == 'golden'),
-                           'selected': _counts(rows[:end], role == 'golden')}
+                           'selected': _counts(rows[:end], role == 'golden'),
+                           'outcomes': {'selected': _outcomes(rows[:end]), 'tail': _outcomes(rows[end:])}}
+            _validate_batch(payload, golden=role == 'golden', expected_rows=len(group), remaining=needed)
+            if not part.exists():
                 _save(part, payload)
-            if payload['measured']['rows'] != len(group):
-                raise ValueError('incomplete batch receipt')
             parts.append(payload)
             pins[part.name] = gate1_data._digest(part)
             if sum(p['selected']['qualified'] for p in parts) >= spec['quota']:
                 break
-    selected = _combine([p['selected'] for p in parts]); measured = _combine([p['measured'] for p in parts])
+    selected = _combine([p['selected'] for p in parts])
+    measured = _combine([p['measured'] for p in parts])
     receipt = {'registration_sha256': pin, 'role': role, 'quota': spec['quota'], 'quota_met': selected['qualified'] == spec['quota'],
                'selected_in_registration_order': selected, 'measured_including_batch_tail': measured, 'batches': pins}
     final = output / (role+'.json')
@@ -540,14 +590,8 @@ def summarize(path, pin, output):
             expected = sha256(json.dumps(group, separators=(',', ':')).encode()).hexdigest()
             if part['binding'] != {'registration_sha256': pin, 'role': role, 'first_index': first, 'draws_sha256': expected}:
                 raise ValueError('batch does not bind to the registered role and draws')
-            for key in ('selected', 'measured'):
-                counts = part[key]
-                if (not 0 <= counts['qualified'] <= counts['rows'] <= len(group)
-                        or any(sum(counts[k].values()) != counts['rows'] for k in ('root', 'child'))
-                        or any(type(n) is not int or n < 0 for k in ('root', 'child') for n in counts[k].values())):
-                    raise ValueError('inconsistent native measurement counts')
-            if part['measured']['rows'] != len(group):
-                raise ValueError('incomplete native batch')
+            remaining = QUOTAS[role] - sum(p['selected']['qualified'] for p in parts)
+            _validate_batch(part, golden=role == 'golden', expected_rows=len(group), remaining=remaining)
             parts.append(part)
         for mode, key in (('measured', 'measured_including_batch_tail'), ('selected', 'selected_in_registration_order')):
             if _combine([p[mode] for p in parts]) != record[key]:
@@ -566,14 +610,16 @@ def summarize(path, pin, output):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest='action', required=True)
-    check = sub.add_parser('inventory'); check.add_argument('--output', type=Path, required=True)
+    check = sub.add_parser('inventory')
+    check.add_argument('--output', type=Path, required=True)
     reg = sub.add_parser('register')
     for name in ('inventory', 'stats-dir', 'runtime', 'output'):
         reg.add_argument('--'+name, type=Path, required=True)
     for action in ('run-role', 'summarize'):
         cmd = sub.add_parser(action)
         cmd.add_argument('--registration', type=Path, required=True)
-        cmd.add_argument('--sha256', required=True); cmd.add_argument('--directory', type=Path, required=True)
+        cmd.add_argument('--sha256', required=True)
+        cmd.add_argument('--directory', type=Path, required=True)
         if action == 'run-role':
             cmd.add_argument('--role', choices=QUOTAS, required=True)
         else:
