@@ -1,0 +1,191 @@
+--- a/src/include/optimizer/paths.h
++++ b/src/include/optimizer/paths.h
+@@ -54,6 +54,8 @@
+ 
+ extern void generate_gather_paths(PlannerInfo *root, RelOptInfo *rel,
+ 								  bool override_rows);
++extern char *cardest_replay_nested_outer_gather;
++extern bool cardest_check_nested_outer_gather(const char *selector);
+ extern void generate_useful_gather_paths(PlannerInfo *root, RelOptInfo *rel,
+ 										 bool override_rows);
+ extern int	compute_parallel_worker(RelOptInfo *rel, double heap_pages,
+--- a/src/backend/optimizer/path/allpaths.c
++++ b/src/backend/optimizer/path/allpaths.c
+@@ -46,6 +46,7 @@
+ #include "parser/parsetree.h"
+ #include "partitioning/partbounds.h"
+ #include "partitioning/partprune.h"
++#include "postmaster/bgworker_internals.h"
+ #include "rewrite/rewriteManip.h"
+ #include "utils/lsyscache.h"
+ 
+@@ -463,6 +464,103 @@
+ }
+ 
+ /*
++ * Parse the replay selector without changing planner settings.  The alias is
++ * matched as written in the plan, including case.
++ */
++static bool
++parse_nested_outer_gather(const char *selector, size_t *alias_len, int *workers)
++{
++	static const char first[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
++	static const char rest[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789$";
++	const char *worker_text;
++	char	   *end;
++	long		count;
++
++	if (selector == NULL || selector[0] == '\0' ||
++		strchr(first, selector[0]) == NULL)
++		return false;
++	*alias_len = strspn(selector, rest);
++	if (*alias_len >= NAMEDATALEN || selector[*alias_len] != ':')
++		return false;
++	worker_text = selector + *alias_len + 1;
++	if (*worker_text < '1' || *worker_text > '9')
++		return false;
++	count = strtol(worker_text, &end, 10);
++	if (*end != '\0' || count > MAX_PARALLEL_WORKER_LIMIT)
++		return false;
++	*workers = (int) count;
++	return true;
++}
++
++bool
++cardest_check_nested_outer_gather(const char *selector)
++{
++	size_t		alias_len;
++	int			workers;
++
++	return selector != NULL && (selector[0] == '\0' ||
++		parse_nested_outer_gather(selector, &alias_len, &workers));
++}
++
++/*
++ * Keep a native Gather over the witnessed partial SeqScan as the only
++ * complete access path for this base relation.  Leaving the SeqScan only
++ * under Gather prevents join search from extending it into a partial join.
++ * If the exact native candidate did not survive path generation or the
++ * plugin hook, let ordinary planning continue.
++ */
++static bool
++replay_nested_outer_gather(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
++{
++	const char *selector = cardest_replay_nested_outer_gather;
++	const char *alias;
++	size_t		alias_len;
++	int			workers;
++	ListCell   *lc;
++
++	if (selector == NULL || selector[0] == '\0' ||
++		root->query_level != 1 || root->parse->commandType != CMD_SELECT ||
++		!root->parse->hasAggs || root->parse->groupClause != NIL ||
++		root->parse->groupingSets != NIL ||
++		rel->reloptkind != RELOPT_BASEREL || rte->rtekind != RTE_RELATION ||
++		rte->relkind != RELKIND_RELATION || rte->inh ||
++		rte->tablesample != NULL || rte->eref == NULL ||
++		!rel->consider_parallel || rel->lateral_relids != NULL ||
++		rel->partial_pathlist == NIL ||
++		bms_membership(root->all_baserels) != BMS_MULTIPLE ||
++		!parse_nested_outer_gather(selector, &alias_len, &workers) ||
++		workers > max_parallel_workers_per_gather)
++		return false;
++
++	alias = rte->eref->aliasname;
++	if (strlen(alias) != alias_len ||
++		memcmp(alias, selector, alias_len) != 0)
++		return false;
++
++	foreach(lc, rel->partial_pathlist)
++	{
++		Path	   *scan = (Path *) lfirst(lc);
++		GatherPath *gather;
++
++		if (scan->parent != rel || scan->pathtype != T_SeqScan ||
++			!scan->parallel_aware || !scan->parallel_safe ||
++			scan->parallel_workers != workers || scan->param_info != NULL ||
++			scan->pathkeys != NIL)
++			continue;
++
++		/* Match ordinary base Gather costing, with no row override. */
++		gather = create_gather_path(root, rel, scan, rel->reltarget, NULL, NULL);
++		list_free(rel->pathlist);
++		list_free(rel->partial_pathlist);
++		rel->pathlist = list_make1(&gather->path);
++		rel->partial_pathlist = NIL;
++		return true;
++	}
++
++	return false;
++}
++
++/*
+  * set_rel_pathlist
+  *	  Build access paths for a base relation
+  */
+@@ -554,7 +652,8 @@
+ 	 * we postpone gathering until the final scan/join targetlist is available
+ 	 * (see grouping_planner).
+ 	 */
+-	if (rel->reloptkind == RELOPT_BASEREL &&
++	if (!replay_nested_outer_gather(root, rel, rte) &&
++		rel->reloptkind == RELOPT_BASEREL &&
+ 		bms_membership(root->all_baserels) != BMS_SINGLETON)
+ 		generate_useful_gather_paths(root, rel, false);
+ 
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -617,6 +617,8 @@
+ static bool cardest_replay_v4;
+ static bool cardest_replay_v5;
+ static bool cardest_replay_v6;
++static bool cardest_replay_v7;
++char	   *cardest_replay_nested_outer_gather;
+ char	   *cardest_replay_index_outer;
+ int			cardest_replay_finalize_workers;
+ bool		cardest_replay_finalize_keep_top_hash;
+@@ -1381,6 +1383,16 @@
+ 		NULL, NULL, NULL
+ 	},
+ 	{
++		{"cardest_doctor.replay_v7", PGC_INTERNAL, PRESET_OPTIONS,
++			gettext_noop("Shows whether native nested loop outer Gather replay is available."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_v7,
++		true,
++		NULL, NULL, NULL
++	},
++	{
+ 		{"cardest_doctor.replay_finalize_keep_top_hash", PGC_USERSET, QUERY_TUNING_METHOD,
+ 			gettext_noop("Keeps matching top-level partial hash joins eligible during parallel aggregate replay."),
+ 			NULL,
+@@ -3734,8 +3746,27 @@
+ 	return false;
+ }
+ 
++static bool
++check_cardest_replay_nested_outer_gather(char **newval, void **extra, GucSource source)
++{
++	if (cardest_check_nested_outer_gather(*newval))
++		return true;
++	GUC_check_errdetail("Expected alias:workers with a positive worker count, or an empty value.");
++	return false;
++}
++
+ static struct config_string ConfigureNamesString[] =
+ {
++	{
++		{"cardest_doctor.replay_nested_outer_gather", PGC_USERSET, QUERY_TUNING_METHOD,
++			gettext_noop("Keeps a native Gather over the named parallel sequential scan during fixed-plan replay."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_nested_outer_gather,
++		"",
++		check_cardest_replay_nested_outer_gather, NULL, NULL
++	},
+ 	{
+ 		{"cardest_doctor.replay_index_outer", PGC_USERSET, QUERY_TUNING_METHOD,
+ 			gettext_noop("Restricts native index paths by required outer relations during fixed-plan replay."),

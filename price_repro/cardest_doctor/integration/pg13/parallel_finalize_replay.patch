@@ -1,0 +1,172 @@
+--- a/src/include/optimizer/paths.h
++++ b/src/include/optimizer/paths.h
+@@ -73,6 +73,8 @@
+  */
+ extern void create_index_paths(PlannerInfo *root, RelOptInfo *rel);
+ extern char *cardest_replay_index_outer;
++extern int cardest_replay_finalize_workers;
++extern bool cardest_replay_finalize_keep_top_hash;
+ extern bool cardest_check_replay_index_outer(const char *rules);
+ extern void cardest_check_replay_index_inner(PlannerInfo *root, Path *path,
+ 											 Relids available);
+--- a/src/backend/optimizer/plan/planner.c
++++ b/src/backend/optimizer/plan/planner.c
+@@ -3889,8 +3889,9 @@
+ 	 * path, then cost a single ordinary aggregate over it. Leave the input
+ 	 * paths and the native Gather and aggregate cost formulas unchanged.
+ 	 */
+-	if (replay_plain_aggregate(root) && input_rel->consider_parallel &&
+-		!IS_PARTITIONED_REL(input_rel) && input_rel->partial_pathlist != NIL)
++	if (cardest_replay_finalize_workers == 0 && replay_plain_aggregate(root) &&
++		input_rel->consider_parallel && !IS_PARTITIONED_REL(input_rel) &&
++		input_rel->partial_pathlist != NIL)
+ 	{
+ 		Path	   *partial = linitial(input_rel->partial_pathlist);
+ 
+@@ -4128,6 +4129,60 @@
+ }
+ 
+ /*
++ * For a witnessed top-level plain Finalize Aggregate, choose a native
++ * partially grouped path before the ordinary serial/final grouping paths
++ * compete.  When absent, leave the final choice to the ordinary planner.
++ */
++static bool
++replay_finalize_aggregate(PlannerInfo *root, RelOptInfo *input_rel,
++						  RelOptInfo *grouped_rel, RelOptInfo *partially_grouped_rel,
++						  GroupPathExtraData *extra)
++{
++	Query	   *parse = root->parse;
++	int			workers = cardest_replay_finalize_workers;
++	ListCell   *lc;
++
++	if (parse->commandType != CMD_SELECT || !parse->hasAggs ||
++		parse->groupClause != NIL || parse->groupingSets != NIL ||
++		root->hasHavingQual || parse->hasWindowFuncs || parse->hasTargetSRFs ||
++		parse->distinctClause != NIL || parse->sortClause != NIL ||
++		parse->limitCount != NULL || parse->limitOffset != NULL ||
++		IS_PARTITIONED_REL(input_rel) || !grouped_rel->consider_parallel ||
++		workers > max_parallel_workers_per_gather ||
++		partially_grouped_rel == NULL || !extra->partial_costs_set)
++		return false;
++
++	foreach(lc, partially_grouped_rel->partial_pathlist)
++	{
++		Path	   *path = (Path *) lfirst(lc);
++		AggPath    *partial;
++		GatherPath *gather;
++		AggPath    *final;
++		double		rows;
++
++		if (!IsA(path, AggPath) || !path->parallel_safe ||
++			path->parallel_workers != workers || path->param_info != NULL)
++			continue;
++		partial = (AggPath *) path;
++		if (partial->aggstrategy != AGG_PLAIN || partial->aggsplit != AGGSPLIT_INITIAL_SERIAL)
++			continue;
++
++		/* Match generate_gather_paths(..., true) for grouped paths. */
++		rows = path->rows * path->parallel_workers;
++		gather = create_gather_path(root, partially_grouped_rel, path,
++								   partially_grouped_rel->reltarget, NULL, &rows);
++		final = create_agg_path(root, grouped_rel, (Path *) gather,
++								grouped_rel->reltarget, AGG_PLAIN,
++								AGGSPLIT_FINAL_DESERIAL, NIL, NIL,
++								&extra->agg_final_costs, 1.0);
++		add_path(grouped_rel, (Path *) final);
++		return true;
++	}
++
++	return false;
++}
++
++/*
+  * create_ordinary_grouping_paths
+  *
+  * Create grouping paths for the ordinary (that is, non-degenerate) case.
+@@ -4208,6 +4263,10 @@
+ 
+ 	/* Set out parameter. */
+ 	*partially_grouped_rel_p = partially_grouped_rel;
++
++	if (root->query_level == 1 && cardest_replay_finalize_workers > 0 &&
++		replay_finalize_aggregate(root, input_rel, grouped_rel, partially_grouped_rel, extra))
++		return;
+ 
+ 	/* Apply partitionwise aggregation technique, if possible. */
+ 	if (patype != PARTITIONWISE_AGGREGATE_NONE)
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -616,7 +616,10 @@
+ static bool assert_enabled;
+ static bool cardest_replay_v4;
+ static bool cardest_replay_v5;
++static bool cardest_replay_v6;
+ char	   *cardest_replay_index_outer;
++int			cardest_replay_finalize_workers;
++bool		cardest_replay_finalize_keep_top_hash;
+ static char *recovery_target_timeline_string;
+ static char *recovery_target_string;
+ static char *recovery_target_xid_string;
+@@ -1367,6 +1370,26 @@
+ 		true,
+ 		NULL, NULL, NULL
+ 	},
++	{
++		{"cardest_doctor.replay_v6", PGC_INTERNAL, PRESET_OPTIONS,
++			gettext_noop("Shows whether native parallel finalize aggregate replay is available."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_v6,
++		true,
++		NULL, NULL, NULL
++	},
++	{
++		{"cardest_doctor.replay_finalize_keep_top_hash", PGC_USERSET, QUERY_TUNING_METHOD,
++			gettext_noop("Keeps matching top-level partial hash joins eligible during parallel aggregate replay."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_finalize_keep_top_hash,
++		false,
++		NULL, NULL, NULL
++	},
+ 
+ 	{
+ 		{"exit_on_error", PGC_USERSET, ERROR_HANDLING_OPTIONS,
+@@ -2073,6 +2096,16 @@
+ 
+ static struct config_int ConfigureNamesInt[] =
+ {
++	{
++		{"cardest_doctor.replay_finalize_workers", PGC_USERSET, QUERY_TUNING_METHOD,
++			gettext_noop("Selects a native partial aggregate with this worker count for fixed-plan replay."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_finalize_workers,
++		0, 0, MAX_PARALLEL_WORKER_LIMIT,
++		NULL, NULL, NULL
++	},
+ 	{
+ 		{"archive_timeout", PGC_SIGHUP, WAL_ARCHIVING,
+ 			gettext_noop("Forces a switch to the next WAL file if a "
+--- a/src/backend/optimizer/path/joinpath.c
++++ b/src/backend/optimizer/path/joinpath.c
+@@ -817,7 +817,14 @@
+ 	 */
+ 	initial_cost_hashjoin(root, &workspace, jointype, hashclauses,
+ 						  outer_path, inner_path, extra, parallel_hash);
+-	if (!add_partial_path_precheck(joinrel, workspace.total_cost, NIL))
++	/* Replay can consider a legal final partial join even if its lower bound
++	 * loses to a complete path. Keep normal creation, costing and dominance.
++	 */
++	if (!(cardest_replay_finalize_keep_top_hash && root->query_level == 1 &&
++		  cardest_replay_finalize_workers > 0 &&
++		  outer_path->parallel_workers == cardest_replay_finalize_workers &&
++		  bms_equal(joinrel->relids, root->all_baserels)) &&
++		!add_partial_path_precheck(joinrel, workspace.total_cost, NIL))
+ 		return;
+ 
+ 	/* Might be good enough to be worth trying, so let's try it. */

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "price-cardest-repro"
+version = "0.1.0"
+description = "Reproduction of the PRICE cross-database cardinality estimator"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24,<3", "torch>=2.1,<3"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+postgres = ["psycopg[binary]>=3"]
+
+[project.scripts]
+price-cardest = "price.cli:main"
+cardest-doctor = "cardest_doctor.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["price", "cardest_doctor", "cardest_doctor.*", "wsp_card", "wsp_card.*"]
+
+[tool.setuptools.package-data]
+cardest_doctor = ["integration/pg13/*.patch"]

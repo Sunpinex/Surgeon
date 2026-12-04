@@ -1,0 +1,144 @@
+--- a/src/backend/optimizer/plan/planner.c
++++ b/src/backend/optimizer/plan/planner.c
+@@ -60,6 +60,7 @@
+ #include "partitioning/partdesc.h"
+ #include "rewrite/rewriteManip.h"
+ #include "storage/dsm_impl.h"
++#include "utils/guc.h"
+ #include "utils/lsyscache.h"
+ #include "utils/rel.h"
+ #include "utils/selfuncs.h"
+@@ -3825,6 +3826,26 @@
+ }
+ 
+ /*
++ * Replay a top-level plain aggregate above its ordinary parallel input.
++ * Restrict the path alternatives only. Native aggregate and Gather costing
++ * still see the supplied true row estimates.
++ */
++static bool
++replay_plain_aggregate(PlannerInfo *root)
++{
++	Query	   *parse = root->parse;
++	const char *setting;
++
++	if (root->query_level != 1 || parse->commandType != CMD_SELECT ||
++		!parse->hasAggs || parse->groupClause != NIL ||
++		parse->groupingSets != NIL || root->hasHavingQual)
++		return false;
++
++	setting = GetConfigOptionByName("cardest_doctor.replay_plain_aggregate", NULL, true);
++	return setting != NULL && strcmp(setting, "on") == 0;
++}
++
++/*
+  * create_grouping_paths
+  *
+  * Build a new upperrel containing Paths for grouping and/or aggregation.
+@@ -3860,6 +3881,34 @@
+ 	 */
+ 	grouped_rel = make_grouping_rel(root, input_rel, target,
+ 									target_parallel_safe, parse->havingQual);
++
++	/*
++	 * A native Gather can be pruned when transferring true-cardinality input
++	 * tuples costs more than the serial path. For this witnessed shape,
++	 * construct the same unordered Gather from the native cheapest partial
++	 * path, then cost a single ordinary aggregate over it. Leave the input
++	 * paths and the native Gather and aggregate cost formulas unchanged.
++	 */
++	if (replay_plain_aggregate(root) && input_rel->consider_parallel &&
++		!IS_PARTITIONED_REL(input_rel) && input_rel->partial_pathlist != NIL)
++	{
++		Path	   *partial = linitial(input_rel->partial_pathlist);
++
++		if (partial->parallel_workers > 0)
++		{
++			Path	   *gather = (Path *)
++				create_gather_path(root, input_rel, partial,
++								   input_rel->reltarget, NULL, NULL);
++			AggPath    *agg = create_agg_path(root, grouped_rel, gather,
++											 grouped_rel->reltarget,
++											 AGG_PLAIN, AGGSPLIT_SIMPLE,
++											 NIL, NIL, agg_costs, 1.0);
++
++			add_path(grouped_rel, (Path *) agg);
++			set_cheapest(grouped_rel);
++			return grouped_rel;
++		}
++	}
+ 
+ 	/*
+ 	 * Create either paths for a degenerate grouping or paths for ordinary
+--- a/src/backend/optimizer/path/costsize.c
++++ b/src/backend/optimizer/path/costsize.c
+@@ -3143,9 +3143,9 @@
+ 	workspace->inner_skip_rows = inner_skip_rows;
+ }
+ 
+-/* Only the local fixed-plan audit sets this list of direct inner scan aliases. */
++/* Match a direct inner index path against the local audit's alias list. */
+ static bool
+-replay_materialize_index_scan(PlannerInfo *root, Path *inner)
++replay_merge_index_alias(PlannerInfo *root, Path *inner, const char *setting)
+ {
+ 	RangeTblEntry *rte;
+ 	const char *list;
+@@ -3155,7 +3155,7 @@
+ 	if (inner->parent->reloptkind != RELOPT_BASEREL ||
+ 		(inner->pathtype != T_IndexOnlyScan && inner->pathtype != T_IndexScan))
+ 		return false;
+-	list = GetConfigOptionByName("cardest_doctor.replay_merge_material_inner", NULL, true);
++	list = GetConfigOptionByName(setting, NULL, true);
+ 	if (list == NULL || *list == '\0')
+ 		return false;
+ 	rte = planner_rt_fetch(inner->parent->relid, root);
+@@ -3412,8 +3412,19 @@
+ 	 * Never remove one required by correctness or change either cost formula.
+ 	 */
+ 	if (!path->materialize_inner && !path->skip_mark_restore &&
+-		innersortkeys == NIL && replay_materialize_index_scan(root, inner_path))
++		innersortkeys == NIL &&
++		replay_merge_index_alias(root, inner_path, "cardest_doctor.replay_merge_material_inner"))
+ 		path->materialize_inner = true;
++
++	/*
++	 * Suppress only the witnessed optional Material wrapping a direct,
++	 * already ordered index path with native mark/restore support.
++	 * Preserve other Material nodes and the native bare-inner cost.
++	 */
++	if (path->materialize_inner && root->query_level == 1 &&
++		innersortkeys == NIL && ExecSupportsMarkRestore(inner_path) &&
++		replay_merge_index_alias(root, inner_path, "cardest_doctor.replay_merge_bare_inner"))
++		path->materialize_inner = false;
+ 
+ 	/* Charge the right incremental cost for the chosen case */
+ 	if (path->materialize_inner)
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -614,6 +614,7 @@
+ static bool data_checksums;
+ static bool integer_datetimes;
+ static bool assert_enabled;
++static bool cardest_replay_v4;
+ static char *recovery_target_timeline_string;
+ static char *recovery_target_string;
+ static char *recovery_target_xid_string;
+@@ -1345,6 +1346,17 @@
+ 	},
+ 
+ 	{
++		{"cardest_doctor.replay_v4", PGC_INTERNAL, PRESET_OPTIONS,
++			gettext_noop("Shows whether the native CardEst-Doctor v4 replay controls are available."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_v4,
++		true,
++		NULL, NULL, NULL
++	},
++
++	{
+ 		{"exit_on_error", PGC_USERSET, ERROR_HANDLING_OPTIONS,
+ 			gettext_noop("Terminate session on any error."),
+ 			NULL

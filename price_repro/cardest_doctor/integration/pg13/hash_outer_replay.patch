@@ -1,0 +1,74 @@
+--- a/src/backend/optimizer/plan/createplan.c
++++ b/src/backend/optimizer/plan/createplan.c
+@@ -41,6 +41,7 @@
+ #include "parser/parsetree.h"
+ #include "partitioning/partprune.h"
+ #include "utils/lsyscache.h"
++#include "utils/guc.h"
+ 
+ 
+ /*
+@@ -4451,6 +4452,54 @@
+ 	return join_plan;
+ }
+ 
++/* The audit may replay a previously observed hash-outer scan projection.
++ * Select a native createplan flag only. Path choice, estimates, work_mem,
++ * and all cost computations have already completed and are untouched.
++ */
++static bool
++replay_alias_named(const char *list, const char *alias)
++{
++	size_t alias_len = strlen(alias);
++
++	while (list && *list)
++	{
++		size_t token_len = strcspn(list, ",");
++
++		if (token_len == alias_len && strncmp(list, alias, token_len) == 0)
++			return true;
++		list += token_len;
++		if (*list) list++;
++	}
++	return false;
++}
++
++static int
++replay_hash_outer_flags(PlannerInfo *root, HashPath *join)
++{
++	Path *outer = join->jpath.outerjoinpath;
++	RelOptInfo *rel = outer->parent;
++	int original = (join->num_batches > 1) ? CP_SMALL_TLIST : 0;
++	RangeTblEntry *rte;
++	const char *alias;
++	bool small, physical;
++
++	if (rel->reloptkind != RELOPT_BASEREL || rel->relid <= 0 ||
++		!(outer->pathtype == T_SeqScan || outer->pathtype == T_IndexScan ||
++		  outer->pathtype == T_IndexOnlyScan || outer->pathtype == T_BitmapHeapScan))
++		return original;
++	rte = planner_rt_fetch(rel->relid, root);
++	if (rte->rtekind != RTE_RELATION || rte->eref == NULL)
++		return original;
++	alias = rte->eref->aliasname;
++	small = replay_alias_named(GetConfigOptionByName("cardest_doctor.replay_small_tlist", NULL, true), alias);
++	physical = replay_alias_named(GetConfigOptionByName("cardest_doctor.replay_physical_tlist", NULL, true), alias);
++	if (small && physical)
++		elog(ERROR, "ambiguous replay projection for relation alias %s", alias);
++	if (small || physical)
++		return small ? CP_SMALL_TLIST : 0;
++	return original;
++}
++
+ static HashJoin *
+ create_hashjoin_plan(PlannerInfo *root,
+ 					 HashPath *best_path)
+@@ -4480,7 +4529,7 @@
+ 	 * that we don't put extra data in the outer batch files.
+ 	 */
+ 	outer_plan = create_plan_recurse(root, best_path->jpath.outerjoinpath,
+-									 (best_path->num_batches > 1) ? CP_SMALL_TLIST : 0);
++									 replay_hash_outer_flags(root, best_path));
+ 
+ 	inner_plan = create_plan_recurse(root, best_path->jpath.innerjoinpath,
+ 									 CP_SMALL_TLIST);

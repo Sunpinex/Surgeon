@@ -1,0 +1,64 @@
+--- a/src/backend/optimizer/path/costsize.c
++++ b/src/backend/optimizer/path/costsize.c
+@@ -93,6 +93,7 @@
+ #include "optimizer/restrictinfo.h"
+ #include "parser/parsetree.h"
+ #include "utils/lsyscache.h"
++#include "utils/guc.h"
+ #include "utils/selfuncs.h"
+ #include "utils/spccache.h"
+ #include "utils/tuplesort.h"
+@@ -3142,6 +3143,38 @@
+ 	workspace->inner_skip_rows = inner_skip_rows;
+ }
+ 
++/* Only the local fixed-plan audit sets this list of direct inner scan aliases. */
++static bool
++replay_materialize_index_scan(PlannerInfo *root, Path *inner)
++{
++	RangeTblEntry *rte;
++	const char *list;
++	const char *alias;
++	size_t alias_len;
++
++	if (inner->parent->reloptkind != RELOPT_BASEREL ||
++		(inner->pathtype != T_IndexOnlyScan && inner->pathtype != T_IndexScan))
++		return false;
++	list = GetConfigOptionByName("cardest_doctor.replay_merge_material_inner", NULL, true);
++	if (list == NULL || *list == '\0')
++		return false;
++	rte = planner_rt_fetch(inner->parent->relid, root);
++	if (rte->rtekind != RTE_RELATION || rte->eref == NULL)
++		return false;
++	alias = rte->eref->aliasname;
++	alias_len = strlen(alias);
++	while (*list)
++	{
++		size_t len = strcspn(list, ",");
++
++		if (len == alias_len && strncmp(list, alias, len) == 0)
++			return true;
++		list += len;
++		if (*list) list++;
++	}
++	return false;
++}
++
+ /*
+  * final_cost_mergejoin
+  *	  Final estimate of the cost and result size of a mergejoin path.
+@@ -3373,6 +3406,14 @@
+ 		path->materialize_inner = true;
+ 	else
+ 		path->materialize_inner = false;
++
++	/* Replay a witnessed optional Material node before native branch costing.
++	 * Only force insertion for a direct, already ordered inner index path.
++	 * Never remove one required by correctness or change either cost formula.
++	 */
++	if (!path->materialize_inner && !path->skip_mark_restore &&
++		innersortkeys == NIL && replay_materialize_index_scan(root, inner_path))
++		path->materialize_inner = true;
+ 
+ 	/* Charge the right incremental cost for the chosen case */
+ 	if (path->materialize_inner)

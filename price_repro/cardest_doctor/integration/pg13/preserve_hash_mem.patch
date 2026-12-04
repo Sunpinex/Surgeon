@@ -1,0 +1,32 @@
+--- a/pg_hint_plan.c
++++ b/pg_hint_plan.c
+@@ -514,6 +514,7 @@
+ 
+ /* GUC variables */
+ static bool	pg_hint_plan_enable_hint = true;
++static bool pg_hint_plan_cardest_preserve_hash_mem = false;
+ static int debug_level = 0;
+ static int	pg_hint_plan_parse_message_level = INFO;
+ static int	pg_hint_plan_debug_message_level = LOG;
+@@ -650,6 +651,12 @@
+ 	PLpgSQL_plugin	**var_ptr;
+ 
+ 	/* Define custom GUC variables. */
++	DefineCustomBoolVariable("pg_hint_plan.cardest_preserve_hash_mem",
++							 "Keep hash_mem_multiplier unchanged when applying a HashJoin hint.",
++							 "For fixed-plan recosting with an unchanged memory budget.",
++							 &pg_hint_plan_cardest_preserve_hash_mem,
++							 false, PGC_USERSET, 0, NULL, NULL, NULL);
++
+ 	DefineCustomBoolVariable("pg_hint_plan.enable_hint",
+ 			 "Force planner to use plans specified in the hint comment preceding to the query.",
+ 							 NULL,
+@@ -2819,7 +2826,7 @@
+ 	 * Hash join may be rejected for the reason of estimated memory usage. Try
+ 	 * getting rid of that limitation.
+ 	 */
+-	if (enforce_mask == ENABLE_HASHJOIN)
++	if (enforce_mask == ENABLE_HASHJOIN && !pg_hint_plan_cardest_preserve_hash_mem)
+ 	{
+ 		char			buf[32];
+ 		int				new_multipler;

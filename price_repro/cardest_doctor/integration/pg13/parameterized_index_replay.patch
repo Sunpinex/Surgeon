@@ -1,0 +1,313 @@
+--- a/src/backend/optimizer/path/indxpath.c
++++ b/src/backend/optimizer/path/indxpath.c
+@@ -32,8 +32,211 @@
+ #include "optimizer/paths.h"
+ #include "optimizer/prep.h"
+ #include "optimizer/restrictinfo.h"
++#include "parser/parsetree.h"
+ #include "utils/lsyscache.h"
+ #include "utils/selfuncs.h"
++
++
++/* A replay rule only selects paths already generated and costed by PG. */
++typedef struct CardestIndexRule
++{
++	const char *alias;
++	size_t		alias_len;
++	const char *index;
++	size_t		index_len;
++	const char *outer;
++	const char *outer_end;
++	int			outer_count;
++} CardestIndexRule;
++
++static const char *
++cardest_identifier_end(const char *start)
++{
++	static const char first[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
++	static const char rest[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789$";
++	const char *end;
++
++	if (!*start || strchr(first, *start) == NULL)
++		return NULL;
++	end = start + strspn(start, rest);
++	return end - start < NAMEDATALEN ? end : NULL;
++}
++
++static bool
++cardest_parse_index_rule(const char **rules, CardestIndexRule *rule)
++{
++	const char *end;
++
++	rule->alias = *rules;
++	end = cardest_identifier_end(rule->alias);
++	if (end == NULL || *end != ':')
++		return false;
++	rule->alias_len = end - rule->alias;
++
++	rule->index = end + 1;
++	end = cardest_identifier_end(rule->index);
++	if (end == NULL || *end != '=')
++		return false;
++	rule->index_len = end - rule->index;
++
++	rule->outer = ++end;
++	rule->outer_count = 0;
++	if (*end == '-')
++		end++;
++	else
++	{
++		for (;;)
++		{
++			const char *start = end;
++			const char *previous = rule->outer;
++
++			end = cardest_identifier_end(start);
++			if (end == NULL ||
++				(end - start == rule->alias_len && memcmp(start, rule->alias, rule->alias_len) == 0))
++				return false;
++			while (previous < start)
++			{
++				const char *delimiter = strchr(previous, ',');
++
++				if (delimiter - previous == end - start &&
++					memcmp(previous, start, end - start) == 0)
++					return false;
++				previous = delimiter + 1;
++			}
++			rule->outer_count++;
++			if (*end != ',')
++				break;
++			end++;
++		}
++	}
++	rule->outer_end = end;
++	if (*end == ';' && end[1] != '\0')
++		*rules = end + 1;
++	else if (*end == '\0')
++		*rules = end;
++	else
++		return false;
++	return true;
++}
++
++bool
++cardest_check_replay_index_outer(const char *rules)
++{
++	const char *all_rules = rules;
++	CardestIndexRule rule;
++
++	if (rules == NULL || strlen(rules) > 4096)
++		return false;
++	while (*rules != '\0')
++	{
++		const char *current = rules;
++		const char *previous = all_rules;
++
++		if (!cardest_parse_index_rule(&rules, &rule))
++			return false;
++		while (previous < current)
++		{
++			CardestIndexRule prior;
++
++			if (!cardest_parse_index_rule(&previous, &prior) ||
++				(prior.alias_len == rule.alias_len &&
++				 memcmp(prior.alias, rule.alias, rule.alias_len) == 0))
++				return false;
++		}
++	}
++	return true;
++}
++
++static bool
++cardest_name_matches(const char *name, const char *token, size_t len)
++{
++	return name != NULL && strlen(name) == len && memcmp(name, token, len) == 0;
++}
++
++static bool
++cardest_index_rule_for_rel(PlannerInfo *root, RelOptInfo *rel,
++						   CardestIndexRule *matched)
++{
++	const char *rules = cardest_replay_index_outer;
++	const char *alias;
++	CardestIndexRule rule;
++	bool		found = false;
++
++	if (rules == NULL || *rules == '\0' || rel->reloptkind != RELOPT_BASEREL ||
++		rel->rtekind != RTE_RELATION)
++		return false;
++	alias = planner_rt_fetch(rel->relid, root)->eref->aliasname;
++	while (*rules != '\0')
++	{
++		if (!cardest_parse_index_rule(&rules, &rule))
++			elog(ERROR, "invalid native index replay selector");
++		if (cardest_name_matches(alias, rule.alias, rule.alias_len))
++		{
++			if (found)
++				elog(ERROR, "duplicate relation in native index replay selector");
++			*matched = rule;
++			found = true;
++		}
++	}
++	return found;
++}
++
++static bool
++cardest_index_path_matches(PlannerInfo *root, IndexPath *path,
++						   CardestIndexRule *rule)
++{
++	Relids		required = PATH_REQ_OUTER(&path->path);
++	char	   *index_name;
++	int			member = -1;
++	bool		matches;
++
++	if ((path->path.pathtype != T_IndexScan && path->path.pathtype != T_IndexOnlyScan) ||
++		path->path.parallel_aware || bms_num_members(required) != rule->outer_count)
++		return false;
++	index_name = get_rel_name(path->indexinfo->indexoid);
++	matches = cardest_name_matches(index_name, rule->index, rule->index_len);
++	if (index_name != NULL)
++		pfree(index_name);
++	if (!matches)
++		return false;
++
++	while ((member = bms_next_member(required, member)) >= 0)
++	{
++		const char *alias = planner_rt_fetch(member, root)->eref->aliasname;
++		const char *start = rule->outer;
++		bool		found = false;
++
++		while (start < rule->outer_end)
++		{
++			const char *end = start + strcspn(start, ",;");
++
++			if (cardest_name_matches(alias, start, end - start))
++			{
++				found = true;
++				break;
++			}
++			start = end + 1;
++		}
++		if (!found)
++			return false;
++	}
++	return true;
++}
++
++/* Check the actual selected inner path, independent of candidate enumeration. */
++void
++cardest_check_replay_index_inner(PlannerInfo *root, Path *path, Relids available)
++{
++	CardestIndexRule rule;
++
++	if (cardest_index_rule_for_rel(root, path->parent, &rule) &&
++		(!IsA(path, IndexPath) ||
++		 !cardest_index_path_matches(root, (IndexPath *) path, &rule) ||
++		 !bms_is_subset(PATH_REQ_OUTER(path), available)))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("parameterized index replay: selected nested loop inner does not match selector")));
++}
+ 
+ 
+ /* XXX see PartCollMatchesExprColl */
+@@ -734,6 +937,8 @@
+ 	bool		skip_nonnative_saop = false;
+ 	bool		skip_lower_saop = false;
+ 	ListCell   *lc;
++	CardestIndexRule rule;
++	bool		select_inner = cardest_index_rule_for_rel(root, rel, &rule);
+ 
+ 	/*
+ 	 * Build simple index paths using the clauses.  Allow ScalarArrayOpExpr
+@@ -780,7 +985,8 @@
+ 	{
+ 		IndexPath  *ipath = (IndexPath *) lfirst(lc);
+ 
+-		if (index->amhasgettuple)
++		if (index->amhasgettuple &&
++			(!select_inner || cardest_index_path_matches(root, ipath, &rule)))
+ 			add_path(rel, (Path *) ipath);
+ 
+ 		if (index->amhasgetbitmap &&
+--- a/src/include/optimizer/paths.h
++++ b/src/include/optimizer/paths.h
+@@ -72,6 +72,10 @@
+  *	  routines to generate index paths
+  */
+ extern void create_index_paths(PlannerInfo *root, RelOptInfo *rel);
++extern char *cardest_replay_index_outer;
++extern bool cardest_check_replay_index_outer(const char *rules);
++extern void cardest_check_replay_index_inner(PlannerInfo *root, Path *path,
++											 Relids available);
+ extern bool relation_has_unique_index_for(PlannerInfo *root, RelOptInfo *rel,
+ 										  List *restrictlist,
+ 										  List *exprlist, List *oprlist);
+--- a/src/backend/optimizer/plan/createplan.c
++++ b/src/backend/optimizer/plan/createplan.c
+@@ -4091,6 +4091,8 @@
+ 	root->curOuterRels = bms_union(root->curOuterRels,
+ 								   best_path->outerjoinpath->parent->relids);
+ 
++	if (cardest_replay_index_outer != NULL && *cardest_replay_index_outer != '\0')
++		cardest_check_replay_index_inner(root, best_path->innerjoinpath, root->curOuterRels);
+ 	inner_plan = create_plan_recurse(root, best_path->innerjoinpath, 0);
+ 
+ 	/* Restore curOuterRels */
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -615,6 +615,8 @@
+ static bool integer_datetimes;
+ static bool assert_enabled;
+ static bool cardest_replay_v4;
++static bool cardest_replay_v5;
++char	   *cardest_replay_index_outer;
+ static char *recovery_target_timeline_string;
+ static char *recovery_target_string;
+ static char *recovery_target_xid_string;
+@@ -1355,6 +1357,16 @@
+ 		true,
+ 		NULL, NULL, NULL
+ 	},
++	{
++		{"cardest_doctor.replay_v5", PGC_INTERNAL, PRESET_OPTIONS,
++			gettext_noop("Shows whether the native CardEst-Doctor index replay control is available."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_v5,
++		true,
++		NULL, NULL, NULL
++	},
+ 
+ 	{
+ 		{"exit_on_error", PGC_USERSET, ERROR_HANDLING_OPTIONS,
+@@ -3680,8 +3692,27 @@
+ };
+ 
+ 
++static bool
++check_cardest_replay_index_outer(char **newval, void **extra, GucSource source)
++{
++	if (cardest_check_replay_index_outer(*newval))
++		return true;
++	GUC_check_errdetail("Expected alias:index=outer[,outer] rules separated by semicolons; use - for an empty outer set.");
++	return false;
++}
++
+ static struct config_string ConfigureNamesString[] =
+ {
++	{
++		{"cardest_doctor.replay_index_outer", PGC_USERSET, QUERY_TUNING_METHOD,
++			gettext_noop("Restricts native index paths by required outer relations during fixed-plan replay."),
++			NULL,
++			GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE
++		},
++		&cardest_replay_index_outer,
++		"",
++		check_cardest_replay_index_outer, NULL, NULL
++	},
+ 	{
+ 		{"archive_command", PGC_SIGHUP, WAL_ARCHIVING,
+ 			gettext_noop("Sets the shell command that will be called to archive a WAL file."),
