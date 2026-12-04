@@ -1,5 +1,7 @@
 from contextlib import closing
+from decimal import Decimal
 from itertools import product
+import re
 import sqlite3
 from types import SimpleNamespace
 
@@ -7,7 +9,8 @@ import pytest
 
 from cardest_doctor.integration.audit_inputs import parse_subquery
 from price.sql import parse_sql
-from tools.wsp_same_db_export import ExactCounts
+from tools.wsp_same_db_export import ExactCounts, _business_draws, _business_grid
+from tools.wsp_same_db_preflight import ROLE_DESIGN
 
 
 class _FixtureCursor:
@@ -129,3 +132,91 @@ def test_exact_counter_rejects_duplicate_or_null_dimension_primary_keys(snapshot
     stats.sizes["store"] += 1
     with pytest.raises(ValueError, match="primary key"):
         ExactCounts(client, stats, spec, role="val_judge")
+
+
+def test_business_draws_repeat_in_order_and_keep_six_hundred_even_anchors_per_role():
+    quantiles = {str(q): 105 + q // 10_000 for bounds in _business_grid() for q in bounds}
+    roles, marginals = {}, {}
+    for role in ("support", "val_judge"):
+        fact, anchor, _, dims = ROLE_DESIGN[role]
+        edges = [{"from": ["household_demographics" if dim == "income_band" else fact, f"fk_{dim}"],
+                  "to": [dim, "pk"]} for dim in dims]
+        roles[role] = {"fact": fact, "anchor": anchor, "edges": edges, "ranges": {anchor: {"min": 2, "max": 160002}}}
+        prefix = "cr" if role == "support" else "sr"
+        amount = "cr_return_amount" if role == "support" else "sr_return_amt"
+        marginals[role] = {field: {"name": name, "scale": 100, "quantiles": quantiles}
+                           for field, name in [("amount", amount), ("amount_including_tax", f"{prefix}_return_amt_inc_tax")]}
+    plan = {"roles": roles}
+    policy = {"quotas": dict.fromkeys(roles, 600), "marginals": marginals}
+    first = {role: list(_business_draws(plan, policy, role)) for role in roles}
+    assert first == {role: list(_business_draws(plan, policy, role)) for role in reversed(roles)}
+    used_tables = {}
+    for role, roots in first.items():
+        fact, anchor, _, dims = ROLE_DESIGN[role]
+        assert len(roots) == len({uid for uid, _ in roots}) == len({sql for _, sql in roots}) == 600
+        anchors, used_tables[role] = set(), set()
+        for i, (_, sql) in enumerate(roots):
+            q = parse_sql(sql)
+            assert len(q.joins) == 4 + i % 2
+            assert set(q.tables) == {fact, *(dims if i % 2 else dims[:-1])}
+            used_tables[role].update(q.tables)
+            assert len(q.filters) == 5 and all(p.column.table == fact for p in q.filters)
+            ticket, = [p for p in q.filters if p.column.name == anchor]
+            assert ticket.op in (">=", "<=") and ticket.value % 2 == 0 and 40002 <= ticket.value <= 120002
+            anchors.add(ticket.value)
+            for field in marginals[role].values():
+                bounds = {p.op: Decimal(str(p.value)) * 100 for p in q.filters if p.column.name == field["name"]}
+                assert set(bounds) == {">=", "<="}
+                assert bounds[">="] <= bounds["<="]
+                assert all(v == v.to_integral_value() for v in bounds.values())
+        assert len(anchors) == 600
+    assert used_tables["support"].isdisjoint(used_tables["val_judge"])
+
+
+class _MoneyProjectionCursor(sqlite3.Cursor):
+    """Translate only the monetary projection's PostgreSQL bigint cast for this SQL oracle."""
+
+    def execute(self, sql):
+        cast = r'\(("[a-z_]+" \* 100)\)::bigint'
+        return super().execute(re.sub(cast, r'CAST(ROUND(\1) AS INTEGER)', sql))
+
+
+def test_business_count_preserves_exact_cents_nulls_join_masks_and_fractional_cent_fallback(snapshot):
+    cx, client, stats, spec = snapshot
+    fields = ("sr_return_amt", "sr_return_amt_inc_tax")
+    for field in fields:
+        cx.execute(f"ALTER TABLE public.store_returns ADD COLUMN {field} NUMERIC")
+    stats.schema["store_returns"].extend(fields)
+    spec["money_columns"] = dict.fromkeys(fields, 100)
+    client.connection.cursor = lambda name: closing(cx.cursor(factory=_MoneyProjectionCursor))
+    cx.execute("DELETE FROM public.store_returns")
+    rows = [(10, "1.05", "1.05", 1, 1), (20, "1.10", "1.10", 2, 2), (30, "1.06", "1.09", 4, 1),
+            (40, "1.09", "1.10", None, 3), (50, None, "1.05", 1, 1), (None, "1.05", None, 1, 1),
+            (60, "1.04", "1.10", 1, 1), (70, "1.11", "1.10", 1, 1), (None, "1.08", "1.09", 1, 1),
+            (80, "1.07", "1.09", 1, 4)]
+    cx.executemany("INSERT INTO public.store_returns "
+                   "(sr_ticket_number, sr_return_amt, sr_return_amt_inc_tax, sr_store_sk, sr_hdemo_sk) "
+                   "VALUES (?,?,?,?,?)", rows)
+    stats.sizes["store_returns"] = len(rows)
+    counter = ExactCounts(client, stats, spec, role="val_judge")
+    rectangle = ("f.sr_return_amt>=1.05 AND f.sr_return_amt<=1.10 AND "
+                 "f.sr_return_amt_inc_tax>=1.05 AND f.sr_return_amt_inc_tax<=1.10")
+    store = " JOIN store s ON f.sr_store_sk=s.s_store_sk"
+    chain = (" JOIN household_demographics h ON f.sr_hdemo_sk=h.hd_demo_sk "
+             "JOIN income_band i ON h.hd_income_band_sk=i.ib_income_band_sk")
+    cases = [("", rectangle, 6), (store, rectangle, 4), (store + chain, rectangle, 3),
+             (store + chain, rectangle + " AND f.sr_ticket_number>=0", 2),
+             ("", "f.sr_return_amt=1.05", 2), ("", "f.sr_return_amt=1.10", 1),
+             ("", "f.sr_return_amt>1.05 AND f.sr_return_amt<1.10", 4)]
+    for joins, filters, expected in cases:
+        sql = f"SELECT COUNT(*) FROM store_returns f{joins} WHERE {filters}"
+        assert cx.execute(sql).fetchone() == (expected,)
+        assert counter.check(parse_sql(sql, stats.schema)) == expected
+    assert counter.metrics["fast"] == len(cases) and counter.metrics["fallback"] == 0
+
+    for filters, expected in [("f.sr_return_amt>=1.055 AND f.sr_return_amt<1.10", 4),
+                              ("f.sr_return_amt=1.055", 0)]:
+        sql = f"SELECT COUNT(*) FROM store_returns f WHERE {filters}"
+        assert cx.execute(sql).fetchone() == (expected,)
+        assert counter.count(parse_sql(sql, stats.schema)) == expected
+    assert counter.metrics["fallback"] == 2

@@ -5,12 +5,14 @@ import argparse
 from collections import Counter
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from hashlib import sha256
 from math import exp, isfinite, log, prod
 import json
 import os
 from pathlib import Path
 import sqlite3
+import random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -20,7 +22,7 @@ from cardest_doctor.framework.pilot_client import PilotClient
 from cardest_doctor.integration.audit_inputs import _semantic_key
 from price.data import Example
 from price.features import featurize
-from price.sql import parse_sql
+from price.sql import Column, Join, Predicate, Query, parse_sql
 from price.stats import DatabaseStats
 from tools import wsp_same_db_preflight as preflight
 from tools.wsp_day6_holdout import _native
@@ -44,7 +46,47 @@ GOLDEN_MAX_Q = exp(.3)
 GOLDEN_POOL = 18000
 
 
-def register():
+def _business_grid():
+    # Percentages are shared across tables. No support or validation labels enter the grid.
+    centers = (.015, .035, .065, .10, .16, .23, .32, .42, .52, .62, .72, .82, .9, .965)
+    widths = (.001, .003, .008, .02, .04, .09, .18)
+    offsets = (-1.7, -1.12, -.99, -.83, -.5, 0., .5, .83, .99, 1.12, 1.7)
+    for c in centers:
+        for w in widths:
+            for offset in offsets:
+                second = c + w * offset
+                bounds = (c-w/2, c+w/2, second-w/2, second+w/2)
+                if min(bounds) >= 0 and max(bounds) <= 1:
+                    yield tuple(round(v * 1_000_000) for v in bounds)
+
+
+def _business_marginals(plan, enriched):
+    # Each column is independently sorted, retaining no cross-column counts.
+    from itertools import chain
+    import csv
+    requested = sorted(set(chain.from_iterable(_business_grid())))
+    source = Path(preflight._json(Path(plan['runtime']) / 'provision_receipt.json')['source_directory']) / 'data'
+    tables = {}
+    for role in ('support', 'val_judge'):
+        fact = plan['roles'][role]['fact']
+        raw = source / (fact + '.dat')
+        gate1_data._check(raw, enriched['source_table_sha256'][fact])
+        marginal = {}
+        for field in ('amount', 'amount_including_tax'):
+            spec = enriched['equivalent_fields'][field][fact]
+            scale = spec['integer_units_per_sql_unit']
+            with raw.open(encoding='utf-8') as stream:
+                index = spec['source_index_zero_based']
+                values = sorted(int(Decimal(row[index]) * scale) for row in csv.reader(stream, delimiter='|') if row[index])
+            if len(values) != spec['non_null'] or scale != 100:
+                raise ValueError('business-field marginal differs from bound source statistics')
+            marginal[field] = {'name':spec['column'], 'scale':scale, 'quantiles': {
+                str(q): values[round((len(values)-1)*q/1_000_000)] for q in requested}}
+        tables[role] = marginal
+    return tables
+
+
+def register(profile='ticket-quantity'):
     """Fix sources, roles, draw order, controls and estimands before accessing development counts."""
     check = gate1_data._check
     for filename, pin in [('registration.json', PREREG_SHA), ('summary.json', PRE_SUMMARY),
@@ -64,7 +106,7 @@ def register():
     root = preflight.PROJECT / 'price_repro'
     sources = {root / name for name in preflight._json(historical)['sources']}
     sources.update((Path(__file__).resolve(), Path(preflight.__file__).resolve()))
-    return {'schema': 1, 'scope': 'development only; true cardinalities for support, val_judge and golden',
+    policy = {'schema': 1, 'scope': 'development only; true cardinalities for support, val_judge and golden',
             'roles': list(ROLES), 'quotas': {'support': 600, 'val_judge': 600, 'golden': 500, 'golden_imdb': 200},
             'preflight_registration_sha256': PREREG_SHA, 'preflight_summary_sha256': PRE_SUMMARY,
             'preflight_reproducibility_sha256': REPRO_SHA, 'day1_manifest_sha256': day1_pin,
@@ -78,6 +120,25 @@ def register():
             'evaluation': 'all fixed arms, val root and independent child Q/P P50/P90/P95/P99, native root regression count (>5% true cost), Golden median Q ratio and native regressions',
             'selection': 'no ranking or parameter search on validation; an incomplete quota or replay denominator prevents an acceptance claim',
             'inputs': dict(old['inputs']), 'sources': {str(p.relative_to(root)): gate1_data._digest(p) for p in sorted(sources)}}
+    policy['profile'] = profile
+    if profile == 'business-ranges':
+        stat_dir = RUNTIME / 'same-db-economics-stats-r1'
+        receipt = stat_dir/'receipt.json'
+        check(receipt, 'b330dea2a1f218c89a7d02b7f543236872acbd535eaebc573f27e2c67a4b0bad')
+        enriched = preflight._json(receipt)
+        supplied = stat_dir/'stats.json'
+        check(supplied, enriched['stats_sha256'])
+        check(Path(old['statistics']), enriched['base_stats_sha256'])
+        policy['inputs'].update({str(p):gate1_data._digest(p) for p in (receipt,supplied)})
+        policy['statistics'] = str(supplied)
+        policy['marginals'] = _business_marginals(old, enriched)
+        policy['development_sampling'] = ('Same prespecified full marginal grid for net and tax-inclusive return amounts, '
+            'shuffled independently per role; first 600 valid distinct roots, no error-based selection; '
+            'one unique even central ticket threshold per draw, alternate four/five joins. Golden is the original normal cohort.')
+        policy['design_data'] = 'support-only predicate feasibility; validation and formal test errors not used in design'
+    elif profile != 'ticket-quantity':
+        raise ValueError('unknown development workload')
+    return policy
 
 
 def _load(directory, pin):
@@ -92,7 +153,12 @@ def _load(directory, pin):
         gate1_data._check(Path(file), digest)
     for file, digest in policy['sources'].items():
         gate1_data._check(preflight.PROJECT / 'price_repro' / file, digest)
-    return policy, preflight._json(PRE / 'registration.json')
+    plan = preflight._json(PRE / 'registration.json')
+    if policy.get('profile') == 'business-ranges':
+        plan['statistics'] = policy['statistics']
+        for role, fields in policy['marginals'].items():
+            plan['roles'][role]['money_columns'] = {v['name']:v['scale'] for v in fields.values()}
+    return policy, plan
 
 
 @contextmanager
@@ -115,7 +181,37 @@ def _root_draws(plan, policy, role):
     if role == 'golden':
         spec = dict(plan['roles'][role], maximum_draws=policy['golden_pool_limit'])
         plan = dict(plan, seed=policy['golden_seed'], roles={role: spec})
+    if role in ('support','val_judge') and policy.get('profile') == 'business-ranges':
+        return _business_draws(plan, policy, role)
     return preflight.draws(plan, role)
+
+
+def _business_draws(plan, policy, role):
+    spec = plan['roles'][role]
+    fields = policy['marginals'][role]
+    seed = int.from_bytes(sha256(f'same-db-amount-windows-v1:{role}'.encode()).digest(),'big')
+    rng = random.Random(seed)
+    grid = list(_business_grid())
+    rng.shuffle(grid)
+    qty = policy['quotas'][role]
+    if len(grid) < qty:
+        raise ValueError('insufficient distinct registered quantile windows')
+    domain = spec['ranges'][spec['anchor']]
+    lower, upper = domain['min'], domain['max']
+    lo = int(lower+(upper-lower)*.25)
+    hi = int(lower+(upper-lower)*.75)
+    anchors = rng.sample(range(lo+(lo%2),hi+1,2),qty)
+    for i, (bounds, anchor) in enumerate(zip(grid[:qty], anchors, strict=True)):
+        edges = spec['edges'] if i%2 else spec['edges'][:-1]
+        joins = tuple(Join(Column(*e['from']), Column(*e['to'])) for e in edges)
+        tables = tuple(sorted({c.table for join in joins for c in (join.left,join.right)}))
+        predicates = [Predicate(Column(spec['fact'],spec['anchor']),rng.choice(('<=','>=')),anchor)]
+        for field, (left, right) in zip(('amount','amount_including_tax'),(bounds[:2],bounds[2:]),strict=True):
+            info = fields[field]
+            col = Column(spec['fact'],info['name'])
+            for op, q in (('>=',left),('<=',right)):
+                predicates.append(Predicate(col, op, info['quantiles'][str(q)]/info['scale']))
+        yield f'{role}-business-{i:04d}', render_count_sql(Query(tables,joins,tuple(predicates)))
 
 
 def _parts(sql):
@@ -381,6 +477,8 @@ class ExactCounts:
         self.edge_bits = {}
         columns = {t: set() for t in self.tables}
         columns[fact].update((anchor, quantity))
+        self.scales = dict(spec.get('money_columns', {}))
+        columns[fact].update(self.scales)
         edges = [(tuple(e["from"]), tuple(e["to"])) for e in spec["edges"]]
         if sorted(t for _, (t, _) in edges) != sorted(dimensions):
             raise ValueError("registered edges do not cover the authorized dimensions")
@@ -406,7 +504,9 @@ class ExactCounts:
             names = sorted(columns[table])
             if not set(names) <= set(stats.schema[table]):
                 raise ValueError("registered integer projection differs from the bound statistics")
-            fields = ", ".join(f"COALESCE({_name(c)}, {self._NULL})" for c in names)
+            fields = ', '.join(f'COALESCE(({_name(c)} * {self.scales[c]})::bigint, {self._NULL})'
+                               if table == fact and c in self.scales else f'COALESCE({_name(c)}, {self._NULL})'
+                               for c in names)
             expected = stats.sizes[table]
             values = np.empty((expected, len(names)), dtype=np.int64)
             # A named cursor streams rows inside the existing transaction. Never commit here.
@@ -448,6 +548,8 @@ class ExactCounts:
         self.anchors = projected[fact][anchor][anchor_order]
         self.quantities, self.qty_codes = np.unique(projected[fact][quantity][anchor_order], return_inverse=True)
         self.matches = matched_edges[anchor_order]
+        self.monetary = {c: projected[fact][c][anchor_order] for c in self.scales}
+        self.business_histograms = {}
 
     def _bounds(self, coordinates, predicates):
         import numpy as np
@@ -494,6 +596,32 @@ class ExactCounts:
         middle = int(prefix[end, qhi] - prefix[first, qhi] - prefix[end, qlo] + prefix[first, qlo])
         return middle + fringe(lo, first * block) + fringe(end * block, hi)
 
+    def _business_count(self, mask, filters):
+        # Every connected fact subquery for one parent uses the same monetary bounds.
+        # Count its selected fact rows by the FK-match mask once for all those subqueries.
+        import operator
+        comparisons = {'<':operator.lt, '>':operator.gt, '=':operator.eq, '<=':operator.le, '>=':operator.ge}
+        key = []
+        for p in filters:
+            if p.column.table != self.fact or p.op not in comparisons or not isinstance(p.value,(int,float)):
+                return None
+            name = p.column.name
+            if name not in self.monetary and name != self.anchor:
+                return None
+            scaled = Decimal(str(p.value)) * self.scales.get(name,1)
+            if scaled != scaled.to_integral_value():
+                return None
+            key.append((name,p.op,int(scaled)))
+        key = tuple(sorted(key))
+        if key not in self.business_histograms:
+            selected = np.ones(len(self.matches),dtype=bool)
+            for name, op, value in key:
+                axis = self.anchors if name == self.anchor else self.monetary[name]
+                selected &= (axis != self._NULL) & comparisons[op](axis,value)
+            self.business_histograms[key] = np.bincount(self.matches[selected],minlength=1<<len(self.edge_bits))
+        bins = self.business_histograms[key]
+        return int(bins[(np.arange(len(bins)) & mask) == mask].sum())
+
     def _fast(self, query):
         if self.fact not in query.tables:
             if len(query.tables) == 1 and not query.joins and not query.filters:
@@ -509,6 +637,8 @@ class ExactCounts:
         # The registered graph is a tree; these known edges must span all retained tables.
         if mask.bit_count() != len(query.tables) - 1:
             return None
+        if any(p.column.name in self.monetary for p in query.filters):
+            return self._business_count(mask,query.filters)
         anchor_filters, qty_filters = [], []
         for predicate in query.filters:
             if (predicate.column.table != self.fact or type(predicate.value) is not int
@@ -719,10 +849,11 @@ def main():
     cli.add_argument('--sha256')
     cli.add_argument('--role',choices=ROLES)
     cli.add_argument('--arm')
+    cli.add_argument('--profile', choices=('ticket-quantity','business-ranges'), default='ticket-quantity')
     args = cli.parse_args()
     args.directory = args.directory.resolve()
     if args.command == 'register':
-        print(preflight._save(args.directory/'registration.json',register()))
+        print(preflight._save(args.directory/'registration.json',register(args.profile)))
         return
     if not args.sha256:
         cli.error('--sha256 is required for a registered run')
