@@ -9,9 +9,9 @@
 | 当前执行方案 | `wsp_card_12_05.md`，SHA-256 `68e29a3acf7cc4b6c2abf7e4f41c3d7c758bbba903d95be43c34504a476f3a36` |
 | Git 分支与阶段标签 | `experiment/wsp-card-p1`；本次阶段基线标签 `v3-p1-collision-mscn-ready` |
 | 本阶段源码起点 | Step 1 提交 `22026d0`，标签绑定同一提交；工作区当时干净 |
-| 最新完整测试 | V7 修复批次停机后 `675 passed, 17 subtests passed in 34.99s`，零跳过 |
-| 测试回执 | `.runtime/wsp-card/replay-repair-20261205-r1/pytest-final-after-shutdown.log` |
-| 当前优先任务 | V7 五例修复已通过；下一项为联合真值干预，历史诊断完整分母仍有覆盖缺口 |
+| 最新完整测试 | 联合真值批次停机后 `702 passed, 17 subtests passed in 33.75s`，零跳过 |
+| 测试回执 | `.runtime/wsp-card/joint-oracle-48-r1/pytest-final-after-shutdown.log` |
+| 当前优先任务 | 原 48 根联合真值干预已通过核验；下一项为扩充高计划敏感开发负载，并锁定分级门槛 |
 | 正式门控源码基线 | `ebe70d3`；Golden 中位 Q-error 比值 ≤1.01、Golden 零回退；双轮为 45 单位和两次裁判 |
 | 全半径候选模块 | 接口与专项测试通过，P1 双边校准未通过，正式入口待统一接入 |
 | 新可预测性探针 | 已按用户确认登记五折树探针，R₁D≥0.50 准入候选、≤0.10 拒诊候选，其他状态单列 |
@@ -43,7 +43,15 @@ MSCN联合编码覆盖TPC-DS23表87列与IMDB6表26列，37连接，输入维数
 
 用户随后批准pilot_client.py及两份相关测试。最近差异现覆盖强制分支，私有记录绑定设置。原生最小案例和供应源码确认pg_hint_plan强制SeqScan会清空indexlist，导致PG13唯一性证明丢失；成本200.62→310.76。新增候选仅省略已证明unique的Inner Hash Join内侧直接SeqScan提示，其余提示保留，完整物理比较继续生效。原V7最终measure五例5/5通过，差异0，历史基线成本及原候选SHA逐例一致。新增五例成本+0.0743%～+0.1606%，>5%改善0、>5%回退0。原91例加新5例合计96/96，成本下降>5%仍4/96，回退>5%为0/96。原引擎和历史资产未改，10个登记项目实例均fast/wait核验停机。回执 `.runtime/wsp-card/replay-repair-20261205-r1/report.md`，私有诊断目录 `.runtime/wsp-card/replay-five-diagnostics-r1/` 已封存。全量675项测试和17个子测试通过，零跳过。
 
-采样与MSCN六文件批次已提交b563dfd，两个目录final-integrity.json分别绑定76与198个文件，复算差异0。本次三文件重放修复随后独立验收。联合真值干预与分级门控仍需按改动前确认流程分批推进。
+采样与MSCN六文件批次已提交b563dfd，两个目录final-integrity.json分别绑定76与198个文件，复算差异0。三文件重放修复已提交bb35ca0。随后按确认范围新增联合真值诊断，实测见下段；分级门控仍按确认流程分批推进。
+
+用户“继续”确认联合真值诊断两新增文件：tools/wsp_joint_oracle_probe.py和tests/test_wsp_joint_oracle_probe.py。以原support-cost-v7-r2的48个开发根为固定范围，reference/probe各24，五表/六表各24。高误差规则为abs(ln(max(base,10))-ln(max(truth,10)))>2；联合臂替换全部符合阈值的严格多表中间native键，根和单表估计保留。1056个proper槽位中218个入选，高/低估各109；真值零108、非零110，分布13根，另35根保留为空操作。四类向量共240次登记（48baseline、96single、48joint、48fulltruth），登记SHA699692576dc8d7186ad782506d6983abdb83d016c8aca89ae36f90001aca3f28。
+
+原V7实测240/240核验，拒绝/缺失0，复用已有查询真值；只读快照核验沿用24物理表COUNT。根P-error P99原版1.0858161315→joint1.0559219765（-2.75315%），中位均1.000003166。joint计划变化12/48，成本改善>5%为3/48，回退>5%为0/48。single改善4/96，落在3个根，与joint改善集合完全重合，新增/失去均0。fulltruth成本改善>5%为4/48，P-error按定义1。原版仅4/48根P-error>1.05，当前负载计划收益空间偏小。13个有效干预根的P99为1.0858161315→1.0605913908，中位1.0007512363→1.0029676253；35空操作根计划与成本均原样。reference/probe的joint改善分别2/24、1/24。
+
+本轮逐root保存完整cached selected/repeat/recost及cardhash。独立重建240向量、检查253原生事件、复算216主要分位数通过；另一份审阅逐值核对公开聚合、fold/width与配对分层。P-error分母为PG完整真值输入所选参考计划的重估成本，工具保留<1值；本轮该值观测0。成本供计划诊断，真实耗时待同库候选确定后测量。十个项目实例fast/wait停机，702项全量测试与17子测试通过，零跳过。报告 `.runtime/wsp-card/joint-oracle-48-r1/report.md`。
+
+下一批需要先固定新开发负载的生成/筛选规则，再测联合计划敏感度。全新留出继续封存。分级门槛当前散布7个消费者，需统一登记policy后同步；中位上限1.03–1.05尚需选定数值，验证根逐条回退上限或净改善规则也需确定，详见本轮method-review.json。现行源码门槛保持原版。
 
 ## 1. 环境与关键路径
 - 项目根目录：`/home/terryhsu/文档/Surgeon`
