@@ -9,9 +9,9 @@
 | 当前执行方案 | `wsp_card_12_05.md`，SHA-256 `68e29a3acf7cc4b6c2abf7e4f41c3d7c758bbba903d95be43c34504a476f3a36` |
 | Git 分支与阶段标签 | `experiment/wsp-card-p1`；本次阶段基线标签 `v3-p1-collision-mscn-ready` |
 | 本阶段源码起点 | Step 1 提交 `22026d0`，标签绑定同一提交；工作区当时干净 |
-| 最新完整测试 | 五表面板批次停机后 `787 passed, 17 subtests passed in 42.00s`，零跳过 |
-| 测试回执 | `.runtime/wsp-card/sales-five-plan-r1/pytest-final-after-shutdown.log` |
-| 当前优先任务 | catalog_sales 512 父根已取证；1521/1536 成本核验，5 根深层 Gather 重放识别待扩展确认 |
+| 最新完整测试 | Gather 修复与完整复跑停机后 `881 passed, 17 subtests passed in 40.47s`，零跳过 |
+| 测试回执 | `.runtime/wsp-card/sales-five-plan-r2/pytest-final-after-shutdown.log` |
+| 当前优先任务 | 512 根/1536 成本核验已闭环；敏感根仅4/512，需定位4改善与5回退，并推进分级门槛 |
 | 正式门控源码基线 | `ebe70d3`；Golden 中位 Q-error 比值 ≤1.01、Golden 零回退；双轮为 45 单位和两次裁判 |
 | 全半径候选模块 | 接口与专项测试通过，P1 双边校准未通过，正式入口待统一接入 |
 | 新可预测性探针 | 已按用户确认登记五折树探针，R₁D≥0.50 准入候选、≤0.10 拒诊候选，其他状态单列 |
@@ -66,6 +66,16 @@ MSCN联合编码覆盖TPC-DS23表87列与IMDB6表26列，37连接，输入维数
 最小后续修复范围为cardest_doctor/framework/parallel_outer_gather_replay.py与tests/test_pg13_outer_gather_replay.py，需按用户多文件修改前确认流程另批同意。建议识别串行Inner HashJoin外侧祖先链并保持唯一Gather/并行baseSeqScan/别名/父子关系与完整物理核验；原直接路径兼容。确认后新目录重新登记并全量复跑1536次，核对原507根计划和成本逐项一致，补齐5缺失。原runtime与旧回执封存保留。
 
 本批新工具/测试已冻结，85专项通过；停机后787全量与17subtests通过，零跳过。10个项目实例均fast/wait核验停止。官方weights、原512/配对、原V7指纹保持。当前报告 `.runtime/wsp-card/sales-five-plan-r1/report.md`；完整面板成本核验待上述5根补齐，正式新留出继续封存。
+
+用户“下一步”续推已提交的两文件Gather修复范围：cardest_doctor/framework/parallel_outer_gather_replay.py与tests/test_pg13_outer_gather_replay.py。识别器沿serial Inner HashJoin的合法Outer祖先链迭代下行至Inner NestedLoop→Outer Gather→direct parallel SeqScan；保留0层路径、唯一Gather/parallel scan/alias、worker整数范围与父子关系，实际tested depths0/1/3/5，独立审阅至64。producer与_audit_row继续共用selector，_physical全字段比较、pilot_client、原C/引擎均保持。helper SHA27cc82e3e0835be7cd66b5e440f5e7e4ed0efcb177d36ba5ad884e8a4216a2b8；test SHAc0e085136caa24ea4cfd810dce2b74e3d315108b443f806e4fdb898e8a904b33。
+
+新登记sales-five-plan-r2全量重跑，register31fd2a31c385c3b469324b90f3e989788d691c05f1f75d059069f775e34e3549，vectorsbd41dbfd6dfc7e9b1cdfff2a08cfcabe6516a9fb4a936f13fbcbe20afa7ca825，results700b71e3e19f263a1ddb696a558570c4abe67bd90923a1b35b230b8b2281b200。旧19输入/原512行与192配对/349source/8422观察及1536候选向量逐值相同，27登记源码仅helper hash变化。原507根1521病例的整份measured记录（计划digest/真值成本/Q/P）完全一致；旧5根15病例全部补齐，512/512根、1536/1536核验，拒绝/非法/缺失0。r1封存572文件hash仍无差异。
+
+完整512结果：baseline根P-error P50=1.0001818716、P95=1.0183680935、P99=1.0479867222；joint P50=1.0000578030、P95=1.0116559582、P99=1.0555868682（P99+0.725214%），计划变化184/512、成本>5%改善4、>5%回退5。fulltruth计划变化460/512、>5%改善5、回退0、Perror按定义1。敏感资格确定4/512（0.78125%，4来源组），新补5根baseP仅1.0072～1.0202，均低于1.05且无新增>5%改善，所以总体结论保持。所有Perror<1观测0。
+
+独立重审1730完整原生events与1536病例/全部公开聚合一致，原507成本计划逐项parity0差异。原派生父根配对资格116/192继续按输入完全一致诊断保留，成本分母512。完整成本结果供计划诊断，当前面板高敏感数量有限。深层Gather专项96项与相关146项测试通过；最终全量881项+17subtests通过，零跳过。10个项目实例fast/wait停机，官方weights/引擎/快照登记保持。报告 `.runtime/wsp-card/sales-five-plan-r2/report.md`。
+
+下一步候选是支持区成本改善4根与回退5根的逐键/留一干预，先只读预检、不增加新测量。两集合无重叠，共9根/9来源组；每根14个proper键全是higherror低估且truth>0，共126键。全single-key126+joint留一126+三参照27=279逻辑病例；候选无重复，按int truth/float fulltruth分开hash预计288 native measure cache键。该下一批须另列两新文件范围并确认，原512参照、阈值与新留出封存继续保留。Step3分级门槛与正式负载验收仍待推进。
 
 ## 1. 环境与关键路径
 - 项目根目录：`/home/terryhsu/文档/Surgeon`
