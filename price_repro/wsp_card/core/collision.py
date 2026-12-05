@@ -140,6 +140,10 @@ class CollisionAssessment:
     outside_reference_range_uids: tuple[str, ...] = ()
     excluded_same_source: int = 0
     incompatible_candidates: int = 0
+    evidence_only: bool = False
+    truth_floor: float = 1.0
+    independent_neighbors: tuple[str, ...] = ()
+    coverage_sufficient: bool = False
 
 
 def _new_inactive_variation(features, scale):
@@ -148,10 +152,10 @@ def _new_inactive_variation(features, scale):
     return bool(np.any(extended[inactive] >= scale.min_range))
 
 
-def _independent_pair(neighbors):
+def _independent_pair(neighbors, *, conflicts_only=True):
     by_sources = {}
     for neighbor in neighbors:
-        if neighbor.conflict:
+        if not conflicts_only or neighbor.conflict:
             by_sources.setdefault(neighbor.sources, neighbor)
     conflicts = list(by_sources.values())
     for index, first in enumerate(conflicts):
@@ -164,6 +168,7 @@ def _independent_pair(neighbors):
 def assess_full_radius(
     target: CollisionSample, candidates: Iterable[CollisionSample], scale: FrozenCollisionScale,
     *, radius: float, normalization: str = "range", truth_gap: float = 2.0,
+    evidence_only: bool = False, truth_floor: float = 1.0,
 ) -> CollisionAssessment:
     """Find two conflicting neighbors with pairwise-disjoint provenance sets.
 
@@ -172,13 +177,22 @@ def assess_full_radius(
     Missing provenance and newly active coordinates produce unresolved evidence.
     A positive assessment requires two verified independent witnesses even when other
     candidates are unresolved. A negative assessment describes this supplied population.
+    In evidence-only mode, two independent in-radius neighbors are required before
+    reporting that no conflict pair was found. These neighbors may agree in truth.
+    truth_floor applies to log-cardinality gaps, leaving distance and provenance intact.
     """
     radius = _positive(radius, "radius")
     truth_gap = _positive(truth_gap, "truth_gap")
+    truth_floor = _positive(truth_floor, "truth_floor")
+    if truth_floor < 1:
+        raise ValueError("truth_floor must be at least one")
+    if type(evidence_only) is not bool:
+        raise ValueError("evidence_only must be a bool")
     if normalization not in {"raw", "range"}:
         raise ValueError("normalization must be 'raw' or 'range'")
     common = dict(target_uid=target.uid, scale_fingerprint=scale.fingerprint,
-                  radius=radius, normalization=normalization, truth_gap=truth_gap)
+                  radius=radius, normalization=normalization, truth_gap=truth_gap,
+                  evidence_only=evidence_only, truth_floor=truth_floor)
     if target.structure != scale.structure:
         return CollisionAssessment(**common, status="INSUFFICIENT_EVIDENCE",
                                    reason="SCALE_NOT_APPLICABLE", collision=None)
@@ -199,6 +213,8 @@ def assess_full_radius(
     if np.any((target.features < scale.minimum) | (target.features > scale.maximum)):
         outside.add(target.uid)
     excluded = incompatible = 0
+    log_floor = math.log(truth_floor)
+    target_truth = max(target.true_log_card, log_floor)
     seen = set()
     for candidate in candidates:
         if candidate.uid in seen:
@@ -231,17 +247,21 @@ def assess_full_radius(
         if not candidate.sources or _new_inactive_variation(candidate.features, scale):
             unresolved.append(candidate.uid)
             continue
-        gap = abs(candidate.true_log_card - target.true_log_card)
+        gap = abs(max(candidate.true_log_card, log_floor) - target_truth)
         neighbors.append(RadiusNeighbor(candidate.uid, candidate.sources, distance, raw,
                                         normalized, gap, gap > truth_gap))
     neighbors.sort(key=lambda neighbor: (neighbor.distance, neighbor.uid))
     witnesses = _independent_pair(neighbors)
+    independent_neighbors = _independent_pair(neighbors, conflicts_only=False)
     if witnesses:
         status, reason, collision = "COLLISION", "TWO_INDEPENDENT_CONFLICTS", True
     elif unresolved:
         status, reason, collision = "INSUFFICIENT_EVIDENCE", "UNRESOLVED_NEIGHBORS", None
     elif not neighbors:
         status, reason, collision = "INSUFFICIENT_EVIDENCE", "EMPTY_RADIUS", None
+    elif evidence_only and not independent_neighbors:
+        status, reason, collision = ("INSUFFICIENT_EVIDENCE",
+                                     "FEWER_THAN_TWO_INDEPENDENT_NEIGHBORS", None)
     else:
         status, reason, collision = "NO_COLLISION", "FEWER_THAN_TWO_INDEPENDENT_CONFLICTS", False
     return CollisionAssessment(
@@ -249,4 +269,5 @@ def assess_full_radius(
         neighbors=tuple(neighbors), independent_witnesses=witnesses,
         unresolved_uids=tuple(sorted(unresolved)), outside_reference_range_uids=tuple(sorted(outside)),
         excluded_same_source=excluded, incompatible_candidates=incompatible,
+        independent_neighbors=independent_neighbors, coverage_sufficient=bool(independent_neighbors),
     )

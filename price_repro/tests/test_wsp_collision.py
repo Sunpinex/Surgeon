@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import math
 
 from wsp_card.core.collision import CollisionSample, FrozenCollisionScale, assess_full_radius, fit_collision_scale
 
@@ -152,3 +153,107 @@ def test_nonfinite_inputs_and_unknown_normalization_fail():
     with pytest.raises(ValueError):
         assess_full_radius(sample("t"), [], fit_collision_scale(STRUCTURE, [[0], [1]]),
                            radius=.03, normalization="recalculated")
+
+
+def test_auxiliary_mode_preserves_legacy_default_and_reports_sparse_coverage():
+    scale = fit_collision_scale(STRUCTURE, [[0.0], [1.0]])
+    target = sample("target")
+    candidates = [sample("single", .01, 5)]
+    legacy = assess_full_radius(target, candidates, scale, radius=.03)
+    evidence = assess_full_radius(target, candidates, scale, radius=.03,
+                                  evidence_only=True, truth_floor=10)
+    assert legacy.collision is False and legacy.truth_floor == 1.0
+    assert legacy.evidence_only is False
+    assert evidence.status == "INSUFFICIENT_EVIDENCE" and evidence.collision is None
+    assert evidence.reason == "FEWER_THAN_TWO_INDEPENDENT_NEIGHBORS"
+    assert evidence.evidence_only is True and evidence.truth_floor == 10.0
+    assert evidence.independent_neighbors == () and evidence.coverage_sufficient is False
+
+
+def test_auxiliary_coverage_uses_independent_neighbors_including_truth_agreements():
+    scale = fit_collision_scale(STRUCTURE, [[0.0], [1.0]])
+    target = sample("target")
+    candidates = [sample("agreement", .001), sample("conflict", .002, 6)]
+    evidence = assess_full_radius(target, candidates, scale, radius=.03,
+                                  evidence_only=True, truth_floor=10)
+    assert evidence.status == "NO_COLLISION" and evidence.collision is False
+    assert evidence.coverage_sufficient is True
+    assert evidence.independent_neighbors == ("agreement", "conflict")
+    assert evidence.independent_witnesses == ()
+
+
+def test_auxiliary_same_or_overlapping_sources_do_not_supply_coverage():
+    scale = fit_collision_scale(STRUCTURE, [[0.0], [1.0]])
+    target = sample("target", sources={"root"})
+    candidates = [sample("same", .001, 6, {"root"}),
+                  sample("a", .002, 6, {"u", "v"}),
+                  sample("b", .003, 6, {"u"})]
+    evidence = assess_full_radius(target, candidates, scale, radius=.03,
+                                  evidence_only=True, truth_floor=10)
+    assert evidence.status == "INSUFFICIENT_EVIDENCE" and evidence.collision is None
+    assert evidence.excluded_same_source == 1 and evidence.coverage_sufficient is False
+    completed = assess_full_radius(target, [*candidates, sample("c", .004, 6, {"v"})],
+                                    scale, radius=.03, evidence_only=True, truth_floor=10)
+    assert completed.collision is True and completed.coverage_sufficient is True
+    assert completed.independent_witnesses == ("b", "c")
+
+
+def test_truth_floor_removes_zero_versus_eight_but_retains_large_count_conflicts():
+    scale = fit_collision_scale(STRUCTURE, [[0.0], [1.0]])
+    target = sample("zero", truth=0)
+    small = [sample("eight-a", .01, math.log(8)), sample("eight-b", .02, math.log(8))]
+    legacy = assess_full_radius(target, small, scale, radius=.03)
+    evidence = assess_full_radius(target, small, scale, radius=.03,
+                                  evidence_only=True, truth_floor=10)
+    assert legacy.collision is True
+    assert evidence.collision is False and evidence.coverage_sufficient is True
+    assert [neighbor.true_log_gap for neighbor in evidence.neighbors] == [0.0, 0.0]
+    large = [sample("hundred-a", .01, math.log(100)),
+             sample("hundred-b", .02, math.log(100))]
+    result = assess_full_radius(target, large, scale, radius=.03,
+                                evidence_only=True, truth_floor=10)
+    assert result.collision is True
+    assert result.neighbors[0].true_log_gap == pytest.approx(math.log(10))
+
+
+def test_auxiliary_truth_and_radius_boundaries_remain_strict():
+    scale = fit_collision_scale(STRUCTURE, [[0.0], [1.0]])
+    target = sample("target", truth=4)
+    candidates = [sample("conflict", .01, 7), sample("on-truth", .02, 6),
+                  sample("on-radius", .03, 7)]
+    result = assess_full_radius(target, candidates, scale, radius=.03,
+                                evidence_only=True, truth_floor=10)
+    assert result.coverage_sufficient and result.collision is False
+    assert [neighbor.uid for neighbor in result.neighbors] == ["conflict", "on-truth"]
+    assert [neighbor.conflict for neighbor in result.neighbors] == [True, False]
+    candidates[1] = sample("on-truth", .02, np.nextafter(6.0, np.inf))
+    assert assess_full_radius(target, candidates, scale, radius=.03,
+                              evidence_only=True, truth_floor=10).collision is True
+
+
+def test_auxiliary_conflicts_remain_detected_when_agreement_pool_is_enlarged():
+    scale = fit_collision_scale(STRUCTURE, [[0.0], [1.0]])
+    target = sample("target", truth=0)
+    conflicts = [sample("a", .02, math.log(100)), sample("b", .025, math.log(100))]
+    initial = assess_full_radius(target, conflicts, scale, radius=.03,
+                                 evidence_only=True, truth_floor=10)
+    agreements = [sample(f"near-{i}", i * .0001, math.log(8)) for i in range(100)]
+    enlarged = assess_full_radius(target, [*agreements, *conflicts], scale, radius=.03,
+                                  evidence_only=True, truth_floor=10)
+    assert initial.collision and enlarged.collision
+    assert initial.independent_witnesses == enlarged.independent_witnesses == ("a", "b")
+    assert enlarged.coverage_sufficient and len(enlarged.neighbors) == 102
+
+
+@pytest.mark.parametrize("truth_floor", [0, -1, .5, True, float("nan"), float("inf")])
+def test_auxiliary_truth_floor_requires_finite_count_at_least_one(truth_floor):
+    with pytest.raises(ValueError):
+        assess_full_radius(sample("t"), [], fit_collision_scale(STRUCTURE, [[0], [1]]),
+                           radius=.03, truth_floor=truth_floor, evidence_only=True)
+
+
+@pytest.mark.parametrize("value", [0, 1, "true", None])
+def test_auxiliary_mode_requires_boolean_flag(value):
+    with pytest.raises(ValueError, match="evidence_only"):
+        assess_full_radius(sample("t"), [], fit_collision_scale(STRUCTURE, [[0], [1]]),
+                           radius=.03, evidence_only=value)
