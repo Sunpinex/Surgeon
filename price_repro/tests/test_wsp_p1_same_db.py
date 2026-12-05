@@ -343,3 +343,134 @@ def test_original_negative_retains_colliding_clean_background_and_verifies_witne
         p1._original_negative_view(rows, [{**witnesses[0], 'log_truth_gap': 3}, *witnesses[1:]])
     with pytest.raises(ValueError, match='512-row'):
         p1._original_negative_view({s:r for s,r in rows.items() if not s.startswith('clean')}, witnesses)
+
+
+def test_sales_geometry_keeps_constant_dimensions_in_the_distance_denominator():
+    import numpy as np
+    import pytest
+    from tools import wsp_p1_same_db as p1
+
+    rows = np.zeros((3, 10))
+    rows[:, 0] = [0., .125, .5]
+    result = p1._sales_distances(rows)
+    assert result['width'] == 10 and result['varying_dimensions'] == 1
+    assert result['comparable_pairs'] == 3 and result['pairs_below_003'] == 1
+    assert result['max_mean_l1'] == pytest.approx(.05)
+    assert result['nearest_mean_l1_quantiles'][0] == pytest.approx(.0125)
+    assert p1._sales_distances(np.zeros((2,10)))['pairs_below_003'] == 1
+    assert p1._sales_distances(rows[:1])['comparable_pairs'] == 0
+
+
+def _sales_test_source(tmp_path, monkeypatch):
+    import csv
+    import hashlib
+    import json
+    import sqlite3
+
+    data = tmp_path/'data'
+    data.mkdir()
+    csv_dir = tmp_path/'projected'
+    csv_dir.mkdir()
+    db = sqlite3.connect(':memory:')
+    provision = {'source_directory':str(tmp_path),'columns':{},'files':{},'primary_keys':{}}
+    for table,cols in p1._SALES_FIELDS.items():
+        count = 56 if table==p1._SALES_FACT else 7
+        provision['columns'][table] = [[c,'numeric(7,2)' if c in p1._SALES_MONEY else 'integer',False] for c in cols]
+        if table!=p1._SALES_FACT:
+            provision['primary_keys'][table] = f'PRIMARY KEY ({cols[0]})'
+        db.execute('CREATE TABLE '+table+' ('+','.join(c+' NUMERIC' for c in cols)+')')
+        records = []
+        for row in range(count):
+            values = []
+            for i,col in enumerate(cols):
+                if i==0 and table!=p1._SALES_FACT:
+                    v = str(row+1)
+                elif table==p1._SALES_FACT and i<4:
+                    v = None if row==0 and i==0 else str(1+(row+i)%9)
+                elif (row+i)%13==0:
+                    v = None
+                elif col in p1._SALES_MONEY:
+                    v = f'{((row-3)*9+i)/100:.2f}'
+                else:
+                    v = str(row+i)
+                values.append(v)
+            records.append(values)
+        db.executemany('INSERT INTO '+table+' VALUES ('+','.join('?' for _ in cols)+')',records)
+        raw = ''.join('|'.join(v or '' for v in row)+'|\n' for row in records).encode()
+        (data/(table+'.dat')).write_bytes(raw)
+        with (csv_dir/(table+'.csv')).open('w',newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(cols)
+            writer.writerows(records)
+        provision['files'][table] = {'rows':count,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+    ri = tmp_path/'DSGen-software-code-4.0.0'/'tools'/'tpcds_ri.sql'
+    ri.parent.mkdir(parents=True)
+    ri.write_text('\n'.join(f'alter table catalog_sales add constraint edge_{i} foreign key ({fk}) references {dim} ({pk});'
+                            for i,(dim,fk,pk) in enumerate(p1._SALES_EDGES)))
+    provision['source_pins'] = {str(ri): hashlib.sha256(ri.read_bytes()).hexdigest()}
+    path = tmp_path/'provision.json'
+    path.write_text(json.dumps(provision))
+    monkeypatch.setattr(p1,'_P1_GOLDEN_PROVISION_SHA',hashlib.sha256(path.read_bytes()).hexdigest())
+    return path,csv_dir,db
+
+
+def test_sales_stats_match_native_price_and_preserve_exact_predicate_units(tmp_path,monkeypatch):
+    import numpy as np
+    from price.sql import Column,Join
+    from price.stats import DatabaseStats,build_stats
+    provision,csv_dir,db = _sales_test_source(tmp_path,monkeypatch)
+    dest = tmp_path/'stats'
+    receipt = p1.build_sales_support_stats(provision,dest)
+    joins = [Join(Column(p1._SALES_FACT,fk),Column(d,pk)) for d,fk,pk in p1._SALES_EDGES]
+    assert DatabaseStats.load(dest/'stats.json')==build_stats(csv_dir,bins=40,joins=joins)
+    projected = {t:np.load(dest/(t+'.npy'),mmap_mode='r') for t in p1._SALES_FIELDS}
+    counter = p1._SalesExactCounts(projected)
+    assert p1._sales_decode(b'-.07',100)==-7
+    assert p1._sales_decode(b'.00',100)==0 and p1._sales_decode(b'',100)==p1._SALES_NULL
+    with pytest.raises(ValueError):
+        p1._sales_decode(b'1.234',100)
+    assert len(receipt['array_sha256'])==5
+    total, checked, strata, bounds_seen = 0, 0, set(), set()
+    for family,dims,bounds,sql in p1.sales_support_draws(dest):
+        strata.add((family,dims[0],len(dims)))
+        total += 1
+        if total%29==0 or total==1:
+            assert counter.count(dims,bounds)==db.execute(sql).fetchone()[0]
+            checked += 1
+        if total<=16:
+            bounds_seen.add(bounds)
+    assert total==4096 and checked==142 and len(strata)==32 and len(bounds_seen)>8
+    assert p1.build_sales_support_stats(provision,dest)==receipt
+    db.close()
+
+
+def test_sales_stats_refuse_mismatched_source(tmp_path,monkeypatch):
+    provision,_,db = _sales_test_source(tmp_path,monkeypatch)
+    raw = tmp_path/'data'/'warehouse.dat'
+    raw.write_bytes(raw.read_bytes().replace(b'1|',b'9|',1))
+    with pytest.raises(ValueError,match='source differs'):
+        p1.build_sales_support_stats(provision,tmp_path/'stats')
+    db.close()
+
+
+def test_sales_support_requires_all_declared_edges_and_sql_types(tmp_path,monkeypatch):
+    import hashlib
+    import json
+    provision,_,db = _sales_test_source(tmp_path,monkeypatch)
+    spec = json.loads(provision.read_text())
+    ri = next(iter(spec['source_pins']))
+    src = p1.Path(ri)
+    original = src.read_bytes()
+    for wrong in ('type','edge'):
+        if wrong=='type':
+            for c in spec['columns']['catalog_sales']:
+                if c[0]=='cs_list_price':
+                    c[1]='integer'
+        else:
+            src.write_bytes(original.replace(b'cs_ship_mode_sk',b'wrong_key',1))
+            spec['source_pins'][ri] = hashlib.sha256(src.read_bytes()).hexdigest()
+        provision.write_text(json.dumps(spec))
+        monkeypatch.setattr(p1,'_P1_GOLDEN_PROVISION_SHA',hashlib.sha256(provision.read_bytes()).hexdigest())
+        with pytest.raises(ValueError,match='SQL type' if wrong=='type' else 'join edges differ'):
+            p1.build_sales_support_stats(provision,tmp_path/'stats')
+    db.close()

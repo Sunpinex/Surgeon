@@ -147,11 +147,17 @@ def _p1_covariance(directory, pin, stats):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('register', 'stats', 'golden', 'support', 'covariance',
-                                         'register-negative', 'negative-view'))
+                                         'register-negative', 'negative-view', 'register-sales',
+                                         'sales-stats', 'sales-geometry', 'sales-support'))
     parser.add_argument('--directory',type=Path,default=DEFAULT_OUTPUT)
     parser.add_argument('--registration-sha256')
     args=parser.parse_args()
     directory=args.directory.resolve()
+    if args.phase in ('register-sales', 'sales-stats', 'sales-geometry', 'sales-support'):
+        if directory == DEFAULT_OUTPUT.resolve():
+            parser.error('select a separate output directory for the catalog_sales development run')
+        _sales_phase(args.phase, directory, args.registration_sha256)
+        return
     if args.phase in ('register-negative', 'negative-view'):
         if directory == DEFAULT_OUTPUT.resolve():
             parser.error('select a separate output directory for the original-rule negative arm')
@@ -957,10 +963,20 @@ def _original_negative_view(rows, witnesses):
     return view, json_compatible_p1(evidence)
 
 
-def _load_original_negative(directory, pin):
+_NEGATIVE_REGISTRATION = 'ca3434e90f5b2c8ef7e56e685c84d352a2e4f2c13c396f65964ddcc771aa2252'
+_NEGATIVE_VIEW = '25fff145cb5ced35b8c2a84e208e1555088a7f14f6268be3c50b3b4c323adba4'
+
+
+def _load_original_negative(directory, pin, *, published=False):
     registered = Path(directory)/'registration.json'
     gate1_data._check(registered, pin)
-    if preflight._json(registered) != _original_negative_policy():
+    policy = _original_negative_policy()
+    original = preflight._json(registered)
+    if published and pin == _NEGATIVE_REGISTRATION:
+        # Replaying the sealed output on a later revision still requires exact evidence equality.
+        gate1_data._check(Path(directory)/'view.json', _NEGATIVE_VIEW)
+        policy['sources'][str(Path(__file__))] = original['sources'][str(Path(__file__))]
+    if original != policy:
         raise ValueError('negative-arm source or registration changed')
     data = preflight._json(DEFAULT_OUTPUT/'p1-support-observations.json')
     if data['registration_sha256'] != _R2_SUPPORT_REGISTRATION:
@@ -973,10 +989,478 @@ def _load_original_negative(directory, pin):
 
 def read_original_negative(directory, *, registration_sha256):
     """Rebuild the view from signed observations and verify its published membership."""
-    view, evidence = _load_original_negative(directory, registration_sha256)
+    view, evidence = _load_original_negative(directory, registration_sha256, published=True)
     if preflight._json(Path(directory)/'view.json') != evidence:
         raise ValueError('published negative view differs from signed witness reconstruction')
     return view
+
+
+_SALES_FACT = 'catalog_sales'
+_SALES_EDGES = (
+    ('call_center', 'cs_call_center_sk', 'cc_call_center_sk'),
+    ('catalog_page', 'cs_catalog_page_sk', 'cp_catalog_page_sk'),
+    ('ship_mode', 'cs_ship_mode_sk', 'sm_ship_mode_sk'),
+    ('warehouse', 'cs_warehouse_sk', 'w_warehouse_sk'),
+)
+_SALES_DIMS = tuple(d for d, _, _ in _SALES_EDGES)
+_SALES_DIM_FILTERS = {
+    'call_center': ('cc_employees', 'cc_sq_ft', 'cc_mkt_id'),
+    'catalog_page': ('cp_catalog_number', 'cp_catalog_page_number', 'cp_start_date_sk'),
+    'ship_mode': (),
+    'warehouse': ('w_warehouse_sq_ft',),
+}
+_SALES_FAMILIES = {
+    'quantity': ('cs_quantity', 'cs_order_number'),
+    'unit_prices': ('cs_quantity', 'cs_wholesale_cost', 'cs_list_price', 'cs_sales_price'),
+    'extended_prices': ('cs_quantity', 'cs_ext_list_price', 'cs_ext_sales_price', 'cs_net_paid',
+                        'cs_net_paid_inc_tax', 'cs_net_paid_inc_ship'),
+    'joint_ranges': ('cs_quantity', 'cs_order_number', 'cs_wholesale_cost', 'cs_list_price',
+                     'cs_sales_price', 'cs_ext_list_price', 'cs_ext_sales_price', 'cs_coupon_amt',
+                     'cs_net_paid', 'cs_net_paid_inc_tax', 'cs_net_paid_inc_ship'),
+}
+_SALES_FIELDS = {_SALES_FACT: tuple(fk for _, fk, _ in _SALES_EDGES) + tuple(dict.fromkeys(
+    name for family in _SALES_FAMILIES.values() for name in family))}
+_SALES_FIELDS.update({d: (pk, *_SALES_DIM_FILTERS[d]) for d, _, pk in _SALES_EDGES})
+_SALES_MONEY = frozenset(_SALES_FIELDS[_SALES_FACT][4:]) - {'cs_quantity', 'cs_order_number'}
+_SALES_NULL = int(np.iinfo(np.int32).min)
+_SALES_MAX = int(np.iinfo(np.int32).max)
+
+
+def sales_support_design():
+    return {
+        'fact': _SALES_FACT, 'tables': sorted(_SALES_FIELDS), 'edges': [list(e) for e in _SALES_EDGES],
+        'visible_fact_predicate_families': {k: list(v) for k,v in _SALES_FAMILIES.items()},
+        'visible_dimension_predicates': {k: list(v) for k,v in _SALES_DIM_FILTERS.items()},
+        'money_in_integer_cents': sorted(_SALES_MONEY),
+        'depths': [2,4], 'foci': list(_SALES_DIMS), 'draws_per_stratum':128, 'total_draws':4096,
+        'bounds': '33 order-statistic knots per non-null column. Every family interleaves broad, coherent narrow, opposite and independent marginal windows. Fixed hash seed per focal dimension, depth and family. No labels or joint counts enter.',
+        'exact': 'Source SHA/bytes/rows match V7 import. FK membership against unique non-null dimension PKs; missing FK and NULL predicates never match; verify minimum-hash statement per focus/depth/family via live V7 COUNT(*).',
+        'positive': 'Complete deduplicated candidate pool. Four high-error groups each require III <=.25 and 48 noncolliding targets, each with two distinct same-structure controls; retain exactly 512 rows.',
+        'negative': 'Report secondary catalog_sales capacity for 48 disjoint witnesses with R2 padding separately. The formal negative remains the previously locked 512-row catalog_returns original-rule arm.',
+    }
+
+
+def _sales_decode(raw, scale):
+    if not raw:
+        return _SALES_NULL
+    if scale == 100:
+        if len(raw) < 3 or raw[-3:-2] != b'.' or not raw[-2:].isdigit():
+            raise ValueError('expected exact two-place currency in DSGen input')
+        raw = raw[:-3] + raw[-2:]
+    value = int(raw)
+    if not _SALES_NULL < value <= _SALES_MAX:
+        raise ValueError('DSGen input outside the exact int32 storage range')
+    return value
+
+
+def _sales_source_table(table, provision, stage):
+    names = _SALES_FIELDS[table]
+    specs = provision['columns'][table]
+    indices = [next(i for i, col in enumerate(specs) if col[0] == name) for name in names]
+    scales = [100 if name in _SALES_MONEY else 1 for name in names]
+    if any(specs[i][1] != ('integer' if scale == 1 else 'numeric(7,2)')
+           for i,scale in zip(indices,scales,strict=True)):
+        raise ValueError('unexpected sales source SQL type')
+    expected = provision['files'][table]
+    path = Path(provision['source_directory']) / 'data' / (table+'.dat')
+    dest = stage / (table+'.npy')
+    matrix = np.lib.format.open_memmap(dest, mode='w+', dtype='<i4', shape=(len(names),expected['rows']))
+    count, size, digest, batch = 0, 0, sha256(), []
+    with path.open('rb') as source:
+        for raw in source:
+            digest.update(raw)
+            size += len(raw)
+            cells = raw.rstrip(b'\r\n').split(b'|')
+            if len(cells) == len(specs)+1 and cells[-1] == b'':
+                cells.pop()
+            if len(cells) != len(specs):
+                raise ValueError('source row width differs from registered DDL')
+            batch.append([_sales_decode(cells[i],s) for i,s in zip(indices,scales,strict=True)])
+            if len(batch) == 8192:
+                matrix[:,count:count+len(batch)] = np.asarray(batch,dtype=np.int32).T
+                count += len(batch)
+                batch.clear()
+    if batch:
+        matrix[:,count:count+len(batch)] = np.asarray(batch,dtype=np.int32).T
+        count += len(batch)
+    if {'rows':count,'bytes':size,'sha256':digest.hexdigest()} != expected:
+        raise ValueError('sales source differs from registered V7 import')
+    matrix.flush()
+    return matrix
+
+
+def build_sales_support_stats(provision_file, output):
+    """Build the four native fanouts and fixed marginals from five authenticated source tables."""
+    import errno
+    import re
+    from price.stats import ColumnStats, _edges, _fanout, _join_key
+
+    provision_file, output = Path(provision_file), Path(output)
+    gate1_data._check(provision_file, _P1_GOLDEN_PROVISION_SHA)
+    provision = preflight._json(provision_file)
+    ri = Path(provision['source_directory'])/'DSGen-software-code-4.0.0'/'tools'/'tpcds_ri.sql'
+    gate1_data._check(ri,provision['source_pins'][str(ri)])
+    relation_sql = ri.read_text(encoding='utf-8')
+    references = re.findall(r'alter\s+table\s+catalog_sales\s+add\s+constraint\s+\w+\s+foreign\s+key\s*'
+                            r'\(\s*(\w+)\s*\)\s+references\s+(\w+)\s*\(\s*(\w+)\s*\)\s*;',relation_sql,re.I)
+    if not {(fk,dim,pk) for dim,fk,pk in _SALES_EDGES} <= set(references):
+        raise ValueError('sales join edges differ from the pinned RI definitions')
+    output.parent.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=output.parent,prefix='.sales-support-') as scratch:
+        stage = Path(scratch)/'result'
+        stage.mkdir(mode=0o700)
+        sizes, columns, frequencies, arrays, knots = {}, {}, {}, {}, {}
+        for table, names in _SALES_FIELDS.items():
+            matrix = _sales_source_table(table,provision,stage)
+            sizes[table] = matrix.shape[1]
+            columns[table], knots[table] = {}, {}
+            for name, vector in zip(names,matrix,strict=True):
+                values = np.sort(vector[vector != _SALES_NULL])
+                if values.size == 0:
+                    raise ValueError(f'no comparable values for {table}.{name}')
+                scale = 100 if name in _SALES_MONEY else 1
+                low, high = int(values[0])/scale, int(values[-1])/scale
+                edges = _edges(low, high, 40)
+                # Use exactly the native bisect-right bucket convention and floating SQL units.
+                boundaries = np.searchsorted(values.astype(np.float64)/scale, edges[1:-1], side='left')
+                counts = np.diff(np.r_[0,boundaries,len(values)]).astype(int).tolist()
+                columns[table][name] = ColumnStats(edges,counts,sizes[table])
+                if any(name in (fk,pk) for _,fk,pk in _SALES_EDGES):
+                    keys, frequencies_here = np.unique(values,return_counts=True)
+                    frequencies[Column(table,name)] = dict(zip(keys.tolist(),frequencies_here.tolist(),strict=True))
+                else:
+                    knots[table][name] = [int(values[round((len(values)-1)*i/32)]) for i in range(33)]
+            arrays[table] = gate1_data._digest(stage/(table+'.npy'))
+        fanouts = {}
+        for dim,fk,pk in _SALES_EDGES:
+            if provision['primary_keys'][dim] != f'PRIMARY KEY ({pk})':
+                raise ValueError('unexpected dimension primary key')
+            a,b = _join_key(Column(_SALES_FACT,fk),Column(dim,pk))
+            primary_freq = frequencies[Column(dim,pk)]
+            if len(primary_freq)!=sizes[dim] or any(v!=1 for v in primary_freq.values()):
+                raise ValueError('sales dimension PKs must be unique and non-null')
+            fanouts[(a,b)] = (_fanout(columns[a.table][a.name],frequencies[a],frequencies[b]),
+                               _fanout(columns[b.table][b.name],frequencies[b],frequencies[a]))
+        stats = DatabaseStats(40,sizes,columns,fanouts)
+        stats.save(stage/'stats.json')
+        if DatabaseStats.load(stage/'stats.json')!=stats:
+            raise ValueError('sales PRICE statistics failed round trip')
+        receipt = dict(provision_sha256=_P1_GOLDEN_PROVISION_SHA, stats_sha256=gate1_data._digest(stage/'stats.json'),
+                       sources={t:provision['files'][t] for t in _SALES_FIELDS}, columns={t:list(v) for t,v in _SALES_FIELDS.items()},
+                       array_sha256=arrays, marginal_knots=knots, missing_sentinel=_SALES_NULL)
+        pin = preflight._save(stage/'receipt.json',receipt)
+        try:
+            stage.rename(output)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST,errno.ENOTEMPTY):
+                raise
+        gate1_data._check(output/'receipt.json',pin)
+        gate1_data._check(output/'stats.json',receipt['stats_sha256'])
+        for table,h in arrays.items():
+            gate1_data._check(output/(table+'.npy'),h)
+    return receipt
+
+
+def sales_support_draws(stats_directory):
+    """Yield family, joined dimension tables, scaled inclusive intervals and canonical count SQL."""
+    knots = preflight._json(Path(stats_directory)/'receipt.json')['marginal_knots']
+    edges = {dim:Join(Column(_SALES_FACT,fk),Column(dim,pk)) for dim,fk,pk in _SALES_EDGES}
+    for focus_index,focus in enumerate(_SALES_DIMS):
+        rotated = _SALES_DIMS[focus_index:] + _SALES_DIMS[:focus_index]
+        for depth in (2,4):
+            dims = rotated[:depth]
+            for family,fact_fields in _SALES_FAMILIES.items():
+                seed = sha256(f'catalog-sales-p1-v1:{focus}:{depth}:{family}'.encode()).digest()
+                rng = random.Random(int.from_bytes(seed[:16],'big'))
+                fields = [(_SALES_FACT,c) for c in fact_fields]
+                for dim in dims:
+                    names = _SALES_DIM_FILTERS[dim]
+                    fields.extend((dim,c) for c in (names if family=='joint_ranges' else names[:1]))
+                for iteration in range(128):
+                    regime = iteration % 4
+                    anchor = rng.randrange(33)
+                    bounds, predicates = [], []
+                    for j,(table,name) in enumerate(fields):
+                        if regime == 0:
+                            width,center = rng.choice((25,28,30,32)),rng.randrange(33)
+                        elif regime in (1,2) and table==_SALES_FACT and name!='cs_order_number':
+                            width = rng.choice((3,6,10,16,22))
+                            center = (32-anchor if regime==2 and j%2 else anchor) + rng.randint(-2,2)
+                        else:
+                            width = rng.choice((12,18,23,27,30))
+                            center = rng.randrange(33)
+                        lo_index = max(0,min(32-width,center-width//2))
+                        grid = knots[table][name]
+                        lo,hi = grid[lo_index],grid[lo_index+width]
+                        bounds.append((table,name,lo,hi))
+                        for op,v in (('>=',lo),('<=',hi)):
+                            value = v/100 if name in _SALES_MONEY else v
+                            predicates.append(Predicate(Column(table,name),op,value))
+                    q = Query(tuple(sorted((_SALES_FACT,*dims))),tuple(edges[d] for d in dims),tuple(predicates))
+                    yield family,dims,tuple(bounds),render_count_sql(q)
+
+
+class _SalesExactCounts:
+    """Fact-row membership bitsets for exact inclusive ranges and inner joins to unique PKs."""
+    def __init__(self, matrices):
+        self.matrices = matrices
+        self.size = matrices[_SALES_FACT].shape[1]
+        self.lookup = {}
+        self.join_masks = {}
+        self.bounds = {}
+        for dim,fk,pk in _SALES_EDGES:
+            primary = self._column(dim,pk)
+            if np.any(primary == _SALES_NULL) or np.unique(primary).size != primary.size or not primary.size:
+                raise ValueError('invalid sales dimension PKs')
+            order = np.argsort(primary)
+            sorted_keys = primary[order]
+            foreign = self._column(_SALES_FACT,fk)
+            pos = np.minimum(np.searchsorted(sorted_keys,foreign),len(primary)-1)
+            matched = sorted_keys[pos] == foreign
+            self.lookup[dim] = order[pos]
+            self.join_masks[dim] = self._packed(matched)
+
+    def _column(self,table,name):
+        return self.matrices[table][_SALES_FIELDS[table].index(name)]
+
+    @staticmethod
+    def _packed(mask):
+        return int.from_bytes(np.packbits(mask,bitorder='little').tobytes(),'little')
+
+    def _boundary(self,table,name,op,value):
+        key = (table,name,op,value)
+        if key not in self.bounds:
+            vector = self._column(table,name)
+            mask = vector >= value if op=='>=' else vector <= value
+            if op=='<=':
+                mask &= vector != _SALES_NULL
+            if table != _SALES_FACT:
+                mask = mask[self.lookup[table]]
+            self.bounds[key] = self._packed(mask)
+        return self.bounds[key]
+
+    def count(self,dims,bounds):
+        mask = self.join_masks[dims[0]]
+        for dim in dims[1:]:
+            mask &= self.join_masks[dim]
+        for table,name,lo,hi in bounds:
+            if ((table != _SALES_FACT and table not in dims) or _SALES_NULL>=lo or lo>hi):
+                raise ValueError('invalid sales SQL interval')
+            mask &= self._boundary(table,name,'>=',lo) & self._boundary(table,name,'<=',hi)
+            if not mask:
+                break
+        return mask.bit_count()
+
+
+@torch.no_grad()
+def run_sales_support(directory, client, adapter, stats_directory, *, registration_sha256, planning_estimates):
+    """Use every unique registered SQL, all original estimates and the complete candidate-pool gate."""
+    stats_directory, directory = Path(stats_directory), Path(directory)
+    receipt = preflight._json(stats_directory/'receipt.json')
+    gate1_data._check(stats_directory/'stats.json',receipt['stats_sha256'])
+    stats = DatabaseStats.load(stats_directory/'stats.json')
+    matrices = {}
+    for table,names in _SALES_FIELDS.items():
+        path = stats_directory/(table+'.npy')
+        gate1_data._check(path,receipt['array_sha256'][table])
+        matrix = np.load(path,allow_pickle=False,mmap_mode='r')
+        if matrix.dtype != np.dtype('<i4') or matrix.shape != (len(names),stats.sizes[table]):
+            raise ValueError('unexpected sales truth array format')
+        matrices[table] = matrix
+    counter = _SalesExactCounts(matrices)
+    client.cursor.execute("SELECT current_setting('transaction_read_only'),current_setting('transaction_isolation'),current_setting('server_version_num'),(pg_control_system()).system_identifier::text")
+    if tuple(client.cursor.fetchone()) != ('on','repeatable read','130001','7715432419815760747'):
+        raise ValueError('sales support requires the registered read-only repeatable-read V7 snapshot')
+    semantic, unique, audits = {}, {}, {}
+    draws = 0
+    for family,dims,bounds,sql in sales_support_draws(stats_directory):
+        draws += 1
+        q = parse_sql(sql, stats.schema)
+        key = _semantic_key(q)
+        uid = sha256(sql.encode()).hexdigest()
+        if key not in semantic:
+            semantic[key] = uid
+            unique[uid] = family,dims,bounds,sql
+        audit_group = family,dims[0],len(dims)
+        sid = semantic[key]
+        audits[audit_group] = min(sid,audits.get(audit_group,sid))
+    if draws!=4096 or len(audits)!=32 or set(planning_estimates)!=set(unique):
+        raise ValueError('planning estimates or sampling universe differ from preregistration')
+    if any(type(n) is not int or n < 0 for n in planning_estimates.values()):
+        raise ValueError('invalid registered PostgreSQL Plan Rows')
+    checks = set(audits.values())
+    observations = {}
+    for idx,(uid,(family,dims,bounds,sql)) in enumerate(unique.items()):
+        truth = counter.count(dims,bounds)
+        if uid in checks:
+            client.cursor.execute(_select(parse_sql(sql,stats.schema),True))
+            if tuple(client.cursor.fetchone())!=(truth,):
+                raise ValueError('sales exact count differs from live V7 COUNT')
+        observations[uid] = dict(family=family,sql=sql,pg=planning_estimates[uid],truth=truth,
+                                 direct_count_checked=uid in checks)
+        if (idx+1)%1024==0:
+            print(f'Sales support exact counts {idx+1}/{len(unique)}',flush=True)
+    ordered = sorted(unique)
+    for i in range(0,len(ordered),96):
+        ids = ordered[i:i+96]
+        values = adapter.predict_cardinalities([export._example(observations[u]['sql'],planning_estimates[u],stats)
+                                               for u in ids])
+        for uid,value in zip(ids,values,strict=True):
+            observations[uid]['baseline'] = float(value)
+    result = _p1_capacity(_p1_rows(observations,stats))
+    name = 'p1-support-observations.json'
+    pin = _save_p1(directory/name,dict(registration_sha256=registration_sha256,observations=observations,views=result['views']))
+    result.update(registration_sha256=registration_sha256,planned_draws=draws,semantic_duplicates=draws-len(unique),
+                  direct_pg_count_checks=len(checks),audit_groups={','.join(map(str,k)):v for k,v in audits.items()},
+                  exact_nonzero=sum(row['truth']>0 for row in observations.values()),private_observations_file=name,
+                  private_observations_sha256=pin)
+    return result
+
+
+def _sales_policy():
+    """Bind the extension to support, without opening any evaluation role."""
+    negative = RUNTIME/'p1-negative-original-r1'
+    inputs = {DEFAULT_OUTPUT/'registration.json': _R2_SUPPORT_REGISTRATION,
+              negative/'registration.json': _NEGATIVE_REGISTRATION,
+              negative/'view.json': _NEGATIVE_VIEW,
+              DEFAULT_OUTPUT/'covariance.json': 'f2d0c5a95d00ca1a8cc0876e987bed365732c07782e8baa8da213287dc697549',
+              DEFAULT_OUTPUT/'golden-summary.json': 'c05c276399c45880fde51d85580381a501c72a6490d4d0bee806e4ae7a8b3d25',
+              PROVISION: _P1_GOLDEN_PROVISION_SHA, preflight.CHECKPOINT: preflight.WEIGHT_SHA}
+    for path, digest in inputs.items():
+        gate1_data._check(path, digest)
+    previous = preflight._json(DEFAULT_OUTPUT/'registration.json')
+    roles = {role:set(tables) for role,tables in previous['roles'].items()}
+    sales = {'catalog_sales', 'catalog_page', 'call_center', 'ship_mode', 'warehouse'}
+    if any(role != 'support' and tables & sales for role,tables in roles.items()):
+        raise ValueError('sales support overlaps another role')
+    roles['support'].update(sales)
+    root = preflight.PROJECT/'price_repro'
+    extra = [Path(__file__), Path(export.__file__), Path(preflight.__file__), Path(surgery.__file__),
+             Path(gate2_cohorts.__file__), *(root/'price').glob('*.py'), root/'tools/wsp_prepare.py']
+    sources = dict(previous['existing_sources'])
+    for source in extra:
+        sources[str(source.relative_to(root))] = gate1_data._digest(source)
+    for name, digest in sources.items():
+        gate1_data._check(root/name, digest)
+    return {'scope':'catalog_sales support-only extension on the signed TPC-DS SF1 snapshot',
+            'roles':{key:sorted(tables) for key,tables in roles.items()},
+            'snapshot_system_id':previous['snapshot_system_id'], 'engine_sha256':previous['engine_sha256'],
+            'sampling':sales_support_design(), 'inputs':{str(p):h for p,h in inputs.items()}, 'sources':sources,
+            'geometry':'full fixed population, V7 EXPLAIN without ANALYZE and original aligned inputs; '
+                       'summarize all comparable pairs before PRICE or exact support counts; retain every query',
+            'admission':'unchanged R2 full-pool positive rules, 48 per sign/depth with two noncolliding '
+                        'same-structure controls per target, all full-group III <= 0.25, exact 512; '
+                        'separately fixed 512-row negative and signed Golden anchors',
+            'negative_diagnostic':'original negative verified in the catalog_returns support role',
+            'support_intersection':'catalog_sales is present in every new structure and absent in every R2 structure',
+            'neighbors':{'population':'one vote per unique multitable SQL; probe denominator includes '
+                                     'insufficient matched references and constant-feature groups',
+                         'window':'compact JSON of all table/column/inclusive lower/inclusive upper tuples '
+                                  'in sorted order; money in integer cents. Order windows by SHA256 of '
+                                  'support-window-v1 then NUL then the window. Assign to the smaller side '
+                                  'by unique SQL count, reference on ties.',
+                         'reference':'5 neighbors and 5 seeded random controls from the opposite side; '
+                                     'match join graph, filter columns, layout and floor(log2(PG rows)) bucket',
+                         'primary':'old variable-group versus matched random, paired 2000 window bootstraps: '
+                                   'coverage >= 0.5, >= 30 eligible windows, positive lower 95% improvement '
+                                   'bound in mean absolute log truth gap, lower fraction of gaps > 2, '
+                                   'higher residual-sign agreement'},
+            'evaluation_access':False}
+
+
+def _sales_distances(vectors):
+    """Exact mean-L1 geometry for comparable rows, using the full aligned width."""
+    from scipy.spatial.distance import pdist, squareform
+
+    values = np.stack(vectors)
+    n, width = values.shape
+    if width == 0 or not np.isfinite(values).all():
+        raise ValueError('invalid aligned support features')
+    variable = np.any(values != values[0], axis=0)
+    distances = (pdist(values[:,variable], metric='cityblock') / width
+                 if variable.any() else np.zeros(n*(n-1)//2))
+    result = {'rows':n, 'width':width, 'varying_dimensions':int(variable.sum()),
+              'comparable_pairs':len(distances), 'pairs_below_003':int((distances < .03).sum()),
+              'max_mean_l1':float(distances.max()) if distances.size else None}
+    if n > 1:
+        matrix = squareform(distances)
+        np.fill_diagonal(matrix, np.inf)
+        result['nearest_mean_l1_quantiles'] = np.quantile(matrix.min(axis=1), [0,.5,.95,1]).tolist()
+    return result
+
+
+def _sales_geometry(client, stats_directory, directory, pin):
+    from wsp_card.core.subquery_data import join_subgraph_signature, filter_columns_signature
+
+    stats = DatabaseStats.load(stats_directory/'stats.json')
+    estimates, strata, seen = {}, defaultdict(list), set()
+    draws = 0
+    for _, _, _, sql in sales_support_draws(stats_directory):
+        draws += 1
+        query = parse_sql(sql, stats.schema)
+        key = _semantic_key(query)
+        if key in seen:
+            continue
+        seen.add(key)
+        if 'catalog_sales' not in query.tables:
+            raise ValueError('unexpected table structure in sales support')
+        sid = sha256(sql.encode()).hexdigest()
+        estimate = export.estimate(client.cursor, query)
+        estimates[sid] = estimate
+        example = export._example(sql, estimate, stats)
+        layout, vector = aligned_price_features(query, example, bins=stats.bins, artifact_compat=True)
+        structure = (join_subgraph_signature(query, database='tpcds'), filter_columns_signature(query), layout)
+        strata[structure].append(vector)
+        if draws % 1024 == 0:
+            print(f'Sales support geometry {draws}/4096 draws', flush=True)
+    if draws != 4096 or len(estimates) != len(seen):
+        raise ValueError('unexpected registered sales draw population')
+    groups = [{**_sales_distances(vectors), 'join_subgraph':g, 'filter_columns':c,
+               'layout_sha256':sha256(layout.encode()).hexdigest()}
+              for (g,c,layout),vectors in sorted(strata.items())]
+    estimates_sha = _save_p1(directory/'planning-estimates.json', estimates)
+    return {'registration_sha256':pin, 'draws':draws, 'unique_sql':len(seen), 'strata':groups,
+            'planning_estimates_sha256':estimates_sha,
+            'stats_receipt_sha256':gate1_data._digest(stats_directory/'receipt.json'),
+            'comparable_pairs':sum(g['comparable_pairs'] for g in groups),
+            'pairs_below_003':sum(g['pairs_below_003'] for g in groups),
+            'no_truth_or_price_prediction':True}
+
+
+def _sales_phase(phase, directory, pin):
+    policy = _sales_policy()
+    if phase == 'register-sales':
+        directory.mkdir(mode=0o700, parents=False, exist_ok=True)
+        print(_save_p1(directory/'registration.json', policy))
+        return
+    if not pin:
+        raise ValueError('supply the registration SHA-256')
+    gate1_data._check(directory/'registration.json', pin)
+    if policy != preflight._json(directory/'registration.json'):
+        raise ValueError('sales source or protocol differs from registration')
+    stats_directory = directory/'support-stats'
+    if phase == 'sales-stats':
+        build_sales_support_stats(PROVISION, stats_directory)
+        print(gate1_data._digest(stats_directory/'receipt.json'))
+        return
+    torch.set_num_threads(1)
+    with export._tpcds({'runtime':str(PROVISION.parent)}) as client:
+        if phase == 'sales-geometry':
+            report = _sales_geometry(client, stats_directory, directory, pin)
+            print(_save_p1(directory/'geometry.json', report))
+            return
+        report = preflight._json(directory/'geometry.json')
+        if report['registration_sha256'] != pin:
+            raise ValueError('geometry belongs to a different sales registration')
+        gate1_data._check(stats_directory/'receipt.json', report['stats_receipt_sha256'])
+        path = directory/'planning-estimates.json'
+        gate1_data._check(path, report['planning_estimates_sha256'])
+        adapter = export.PRICEAdapter.from_checkpoint(preflight.CHECKPOINT, device='cpu')
+        result = run_sales_support(directory, client, adapter, stats_directory, registration_sha256=pin,
+                                   planning_estimates=preflight._json(path))
+        gate1_data._check(preflight.CHECKPOINT, preflight.WEIGHT_SHA)
+        print(_save_p1(directory/'support-summary.json', {'registration_sha256':pin,
+                    'geometry_sha256':gate1_data._digest(directory/'geometry.json'), 'result':result}))
 
 
 if __name__ == "__main__":
