@@ -1,10 +1,18 @@
 from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
 from unittest.mock import Mock, call
 
+import pytest
+
+from cardest_doctor.framework.pg_audit import AuditError, _physical
 from cardest_doctor.framework.parallel_finalize_replay import (
     FINALIZE_REPLAY_PIN, FINALIZE_REPLAY_SETTING, FINALIZE_REPLAY_WITNESS, finalize_workers,
 )
-from cardest_doctor.framework.pilot_client import PilotClient
+from cardest_doctor.framework.pilot_client import PilotClient, _physical_diffs
 
 
 def _parallel_plan():
@@ -80,3 +88,70 @@ def test_finalize_replay_restores_witnessed_merge_materialization_in_same_savepo
         call('ROLLBACK TO SAVEPOINT cardest_v4_replay'),
         call('RELEASE SAVEPOINT cardest_v4_replay'),
     ]
+
+
+def test_native_seqscan_hint_loses_inner_unique_proof_and_remains_rejected(tmp_path):
+    """Witness the current native limitation without accepting a different plan.
+
+    This fixture isolates the uniqueness discrepancy found after Finalize replay
+    restored the development plans. No research cluster or saved plan is read.
+    The explicit bad SeqScan candidate must be rejected. Successful alternative
+    replay candidates are checked separately.
+    """
+    directory = os.environ.get('CARDEST_PG13_REPLAY_BIN')
+    if not directory:
+        pytest.skip('requires the PostgreSQL 13.1 replay build and pg_hint_plan')
+    binary = Path(directory).resolve()
+    assert subprocess.check_output([binary/'postgres', '--version'], text=True).strip() == 'postgres (PostgreSQL) 13.1'
+    data = tmp_path/'data'
+    subprocess.run([binary/'initdb', '--no-locale', '-A', 'trust', '-D', data],
+                   check=True, capture_output=True)
+    sql = 'SELECT COUNT(*) FROM f ff JOIN d dd ON ff.k=dd.k'
+    explain = 'EXPLAIN(VERBOSE,FORMAT JSON) ' + sql + ';'
+    commands = [
+        "LOAD 'pg_hint_plan';",
+        'CREATE TABLE f(k int, v int);',
+        'CREATE TABLE d(k int PRIMARY KEY, v int);',
+        'INSERT INTO f SELECT i%100,i FROM generate_series(1,10000) i;',
+        'INSERT INTO d SELECT i,i FROM generate_series(0,99) i;',
+        'ANALYZE f;', 'ANALYZE d;',
+        'SET max_parallel_workers_per_gather=0;',
+        'SET enable_nestloop=off;', 'SET enable_mergejoin=off;',
+        explain,
+        '/*+ HashJoin(ff dd) Leading((ff dd)) */ ' + explain,
+        '/*+ SeqScan(ff) */ ' + explain,
+        '/*+ SeqScan(dd) */ ' + explain,
+    ]
+    run = subprocess.run([binary/'postgres', '--single', '-D', data, 'postgres'],
+                         input='\n'.join(commands)+'\n', check=True, capture_output=True, text=True)
+    # A standalone backend can report a SQL error while still exiting with zero.
+    assert 'ERROR:' not in run.stderr, run.stderr
+    decoder = json.JSONDecoder()
+    plans = [decoder.raw_decode(run.stdout[match.start():])[0][0]['Plan']
+             for match in re.finditer(r'\[\s*\{\s*"Plan"', run.stdout)]
+    assert len(plans) == 4
+    natural, leading, outer_scan, inner_scan = plans
+    target, observed = _physical(natural), _physical(inner_scan)
+    assert natural['Plans'][0]['Node Type'] == inner_scan['Plans'][0]['Node Type'] == 'Hash Join'
+    assert natural['Plans'][0]['Inner Unique'] is True
+    assert inner_scan['Plans'][0]['Inner Unique'] is False
+    assert _physical(leading) == _physical(outer_scan) == target
+    assert target != observed
+    assert _physical_diffs(target, observed) == [['root.0.Inner Unique', [True, False]]]
+    assert inner_scan['Total Cost'] > natural['Total Cost']
+
+    # Feed the actual native mismatch to the client comparator. This tests its
+    # rejection contract, rather than claiming every native hint fails here.
+    selected, replay = {'Plan': natural}, {'Plan': inner_scan}
+    client = PilotClient.__new__(PilotClient)
+    client.cursor = Mock()
+    client.deployment = {}
+    estimates, truth = {'fixture': 100}, {'fixture': 200}
+    client.explain = Mock(side_effect=lambda _sql, cards, hint='': selected if cards == estimates else replay)
+    with pytest.raises(AuditError, match='changed the selected physical plan') as refused:
+        client.measure(sql, estimates, truth)
+    detail = refused.value.private_detail
+    assert detail['target'] == selected and detail['closest'] == replay
+    assert detail['differences'] == [['root.0.Inner Unique', [True, False]]]
+    assert _physical(detail['target']['Plan']) != _physical(detail['closest']['Plan'])
+    client.cursor.execute.assert_not_called()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -216,6 +217,41 @@ def _physical_diffs(target, replay, path="root"):
     return diffs
 
 
+def _unique_inner_seqscan_hint(target, hint):
+    """Leave unique inner base scans to PG while retaining the other hints.
+
+    Forcing SeqScan on a primary-key relation can also remove the planner's
+    inner-uniqueness proof. The extra candidate keeps all other hints and
+    still requires complete physical equality.
+    """
+    aliases = Counter()
+    nodes = []
+    pending = [target]
+    while pending:
+        node = pending.pop()
+        nodes.append(node)
+        if isinstance(node.get("Alias"), str):
+            aliases[node["Alias"]] += 1
+        pending.extend(node.get("Plans", ()))
+
+    for node in nodes:
+        children = node.get("Plans", ())
+        if (node.get("Node Type") != "Hash Join" or node.get("Join Type") != "Inner"
+                or node.get("Inner Unique") is not True
+                or len(children) != 2):
+            continue
+        inner = children[1]
+        if (inner.get("Node Type") != "Hash" or inner.get("Parent Relationship") != "Inner"
+                or len(inner.get("Plans", ())) != 1):
+            continue
+        scan = inner["Plans"][0]
+        alias = scan.get("Alias")
+        if (scan.get("Node Type") == "Seq Scan" and not scan.get("Plans")
+                and isinstance(alias, str) and aliases[alias] == 1):
+            hint = hint.replace(f"SeqScan({_name(alias)})", "")
+    return hint
+
+
 def _projection_flags(target, current):
     """Find differing target lists on direct outer base scans of the same Hash Join.
 
@@ -399,8 +435,12 @@ class PilotClient:
         self.cursor.execute(hint + " " + cmd + " EXPLAIN (VERBOSE, FORMAT JSON) " + sql)
         return self.cursor.fetchone()[0][0]
 
-    def _explain_v4_replay(self, sql, truth, hint, setting, value):
-        return self._explain_replay(sql, truth, hint, ((setting, value),))
+    def _explain_v4_replay(self, sql, truth, hint, setting, value, *, observe=None):
+        settings = ((setting, value),)
+        replay = self._explain_replay(sql, truth, hint, settings)
+        if observe is not None:
+            observe(replay, settings)
+        return replay
 
     def _explain_replay(self, sql, truth, hint, settings):
         self.cursor.execute("SAVEPOINT cardest_v4_replay")
@@ -413,20 +453,23 @@ class PilotClient:
             self.cursor.execute("ROLLBACK TO SAVEPOINT cardest_v4_replay")
             self.cursor.execute("RELEASE SAVEPOINT cardest_v4_replay")
 
-    def _explain_index_replay(self, sql, truth, hint, value):
-        return self._try_replay(sql, truth, hint, ((INDEX_REPLAY_SETTING, value),))
+    def _explain_index_replay(self, sql, truth, hint, value, *, observe=None):
+        return self._try_replay(sql, truth, hint, ((INDEX_REPLAY_SETTING, value),), observe=observe)
 
-    def _try_replay(self, sql, truth, hint, settings):
+    def _try_replay(self, sql, truth, hint, settings, *, observe=None):
         try:
-            return self._explain_replay(sql, truth, hint, settings)
+            replay = self._explain_replay(sql, truth, hint, settings)
         except Exception as error:
             code = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
             primary = getattr(getattr(error, "diag", None), "message_primary", "") or ""
             if code == "0A000" and primary.startswith(("parameterized index replay:", "parallel finalize replay:")):
                 return None
             raise
+        if observe is not None:
+            observe(replay, settings)
+        return replay
 
-    def _try_finalize(self, sql, truth, hint, target, workers):
+    def _try_finalize(self, sql, truth, hint, target, workers, *, observe=None):
         from .pg_audit import _physical
 
         base = ((FINALIZE_REPLAY_SETTING, str(workers)),)
@@ -435,7 +478,7 @@ class PilotClient:
         if finalize_has_top_hash(target):
             variants.append((base + (keep_hash,), {FINALIZE_TOP_HASH_WITNESS: True}))
         for settings, witness in variants:
-            forced = self._try_replay(sql, truth, hint, settings)
+            forced = self._try_replay(sql, truth, hint, settings, observe=observe)
             if forced is None:
                 continue
             observed = _physical(forced["Plan"])
@@ -444,20 +487,22 @@ class PilotClient:
                 return forced, event
             material = _merge_material_aliases(target, observed)
             if material:
-                forced = self._try_replay(sql, truth, hint, settings + ((_MATERIAL_MERGE_INNER, material),))
+                forced = self._try_replay(sql, truth, hint, settings + ((_MATERIAL_MERGE_INNER, material),),
+                                         observe=observe)
                 event[MERGE_MATERIAL_WITNESS] = material
             elif selector := changed_index_replay_setting(target, observed):
-                forced = self._try_replay(sql, truth, hint, settings + ((INDEX_REPLAY_SETTING, selector),))
+                forced = self._try_replay(sql, truth, hint, settings + ((INDEX_REPLAY_SETTING, selector),),
+                                         observe=observe)
                 event[INDEX_REPLAY_WITNESS] = selector
             if forced is not None and _physical(forced["Plan"]) == target:
                 return forced, event
         return None, {}
 
-    def _try_outer_gather(self, sql, truth, hint, target, selector):
+    def _try_outer_gather(self, sql, truth, hint, target, selector, *, observe=None):
         from .pg_audit import _physical
 
         settings = ((OUTER_GATHER_REPLAY_SETTING, selector),)
-        forced = self._try_replay(sql, truth, hint, settings)
+        forced = self._try_replay(sql, truth, hint, settings, observe=observe)
         if forced is None:
             return None, {}
         observed = _physical(forced["Plan"])
@@ -466,7 +511,8 @@ class PilotClient:
             return forced, event
         index_selector = changed_index_replay_setting(target, observed)
         if index_selector:
-            forced = self._try_replay(sql, truth, hint, settings + ((INDEX_REPLAY_SETTING, index_selector),))
+            forced = self._try_replay(sql, truth, hint, settings + ((INDEX_REPLAY_SETTING, index_selector),),
+                                     observe=observe)
             if forced is not None and _physical(forced["Plan"]) == target:
                 event[INDEX_REPLAY_WITNESS] = index_selector
                 return forced, event
@@ -508,10 +554,27 @@ class PilotClient:
                     for scans in (False, True):
                         hints.append(pg_hints(selected, leading=leading, include_scans=scans, **opts))
 
+        # Keep the ordinary candidates first so their successful audits stay unchanged.
+        hints.append(_unique_inner_seqscan_hint(target, pg_hints(selected)))
+
         best = None
-        for hint in dict.fromkeys(hints):
-            replay = self.explain(sql, truth, hint)
+
+        def consider(replay, hint, settings=()):
+            # Keep failed forced plans private without relaxing physical equality.
+            nonlocal best
             observed = _physical(replay["Plan"])
+            differences = _physical_diffs(target, observed)
+            if best is None or len(differences) < len(best["differences"]):
+                best = {"differences": differences, "target": selected, "closest": replay,
+                        "hint": hint, "settings": [list(pair) for pair in settings]}
+            return observed
+
+        for hint in dict.fromkeys(hints):
+            def observe(replay, settings):
+                consider(replay, hint, settings)
+
+            replay = self.explain(sql, truth, hint)
+            observed = consider(replay, hint)
             flags = None
             if observed != target:
                 flags = _projection_flags(target, observed)
@@ -523,7 +586,10 @@ class PilotClient:
                         replay = self.explain(sql, truth, hint)
                     finally:
                         self.cursor.execute(stmt, ("", ""))
-                    observed = _physical(replay["Plan"])
+                    observed = consider(replay, hint, (
+                        ('cardest_doctor.replay_small_tlist', flags[0]),
+                        ('cardest_doctor.replay_physical_tlist', flags[1]),
+                    ))
             material = None
             if observed != target:
                 material = _merge_material_aliases(target, observed)
@@ -534,21 +600,21 @@ class PilotClient:
                         replay = self.explain(sql, truth, hint)
                     finally:
                         self.cursor.execute(stmt, ("",))
-                    observed = _physical(replay["Plan"])
+                    observed = consider(replay, hint, ((_MATERIAL_MERGE_INNER, material),))
             v4_event = {}
             if observed != target and _V4_PIN in self.deployment:
                 if _plain_aggregate_mismatch(target, observed):
-                    replay = self._explain_v4_replay(sql, truth, hint, _PLAIN_AGGREGATE, "on")
+                    replay = self._explain_v4_replay(sql, truth, hint, _PLAIN_AGGREGATE, "on", observe=observe)
                     v4_event["plain_aggregate_replay"] = True
                 elif bare := _merge_material_aliases(observed, target):
-                    replay = self._explain_v4_replay(sql, truth, hint, _BARE_MERGE_INNER, bare)
+                    replay = self._explain_v4_replay(sql, truth, hint, _BARE_MERGE_INNER, bare, observe=observe)
                     v4_event["merge_bare_inner_replay"] = bare
                 observed = _physical(replay["Plan"])
             index_event = {}
             if observed != target and INDEX_REPLAY_PIN in self.deployment:
                 selector = changed_index_replay_setting(target, observed)
                 if selector:
-                    forced = self._explain_index_replay(sql, truth, hint, selector)
+                    forced = self._explain_index_replay(sql, truth, hint, selector, observe=observe)
                     if forced is not None and _physical(forced["Plan"]) == target:
                         replay, observed = forced, target
                         flags = material = None
@@ -556,7 +622,7 @@ class PilotClient:
                         index_event[INDEX_REPLAY_WITNESS] = selector
             finalize_event = {}
             if observed != target and workers is not None:
-                forced, finalize_event = self._try_finalize(sql, truth, hint, target, workers)
+                forced, finalize_event = self._try_finalize(sql, truth, hint, target, workers, observe=observe)
                 if forced is not None:
                     replay, observed = forced, target
                     flags = material = None
@@ -564,7 +630,8 @@ class PilotClient:
                     index_event.clear()
             gather_event = {}
             if observed != target and gather_selector:
-                forced, gather_event = self._try_outer_gather(sql, truth, hint, target, gather_selector)
+                forced, gather_event = self._try_outer_gather(sql, truth, hint, target, gather_selector,
+                                                             observe=observe)
                 if forced is not None:
                     replay, observed = forced, target
                     flags = material = None
@@ -579,9 +646,6 @@ class PilotClient:
                 if flags:
                     event["projection_replay"] = {"small_outer": flags[0], "physical_outer": flags[1]}
                 return event
-            differences = _physical_diffs(target, observed)
-            if best is None or len(differences) < len(best["differences"]):
-                best = {"differences": differences, "target": selected, "closest": replay, "hint": hint}
         error = AuditError("all fixed-plan attempts changed the selected physical plan")
         error.private_detail = best
         raise error

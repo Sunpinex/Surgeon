@@ -9,9 +9,9 @@
 | 当前执行方案 | `wsp_card_12_05.md`，SHA-256 `68e29a3acf7cc4b6c2abf7e4f41c3d7c758bbba903d95be43c34504a476f3a36` |
 | Git 分支与阶段标签 | `experiment/wsp-card-p1`；本次阶段基线标签 `v3-p1-collision-mscn-ready` |
 | 本阶段源码起点 | Step 1 提交 `22026d0`，标签绑定同一提交；工作区当时干净 |
-| 最新完整测试 | 补采与 MSCN 批次停机后 `659 passed, 17 subtests passed in 35.94s`，零跳过 |
-| 测试回执 | `.runtime/wsp-card/mscn-joint-baseline-r1/pytest-final-after-shutdown.log` |
-| 当前优先任务 | 新 TPC-DS 阴性已取得拒诊证据；历史完整分母仍有覆盖缺口，V7 五例重放待修复 |
+| 最新完整测试 | V7 修复批次停机后 `675 passed, 17 subtests passed in 34.99s`，零跳过 |
+| 测试回执 | `.runtime/wsp-card/replay-repair-20261205-r1/pytest-final-after-shutdown.log` |
+| 当前优先任务 | V7 五例修复已通过；下一项为联合真值干预，历史诊断完整分母仍有覆盖缺口 |
 | 正式门控源码基线 | `ebe70d3`；Golden 中位 Q-error 比值 ≤1.01、Golden 零回退；双轮为 45 单位和两次裁判 |
 | 全半径候选模块 | 接口与专项测试通过，P1 双边校准未通过，正式入口待统一接入 |
 | 新可预测性探针 | 已按用户确认登记五折树探针，R₁D≥0.50 准入候选、≤0.10 拒诊候选，其他状态单列 |
@@ -37,9 +37,13 @@ Step 2 输入核验发现旧 `p1-sales-independent-neighbors-r1/sampling-retry.l
 
 Hockey新参考1953条，保留既有127参考后总2080，原67目标有41个折外预测、26个容量不足。Baseball固定3904条新参考与原131目标合计4035，89个原目标可评分、42个不足。完整两组R为null，保留原分母；可评分子集描述性R分别0.630646、0.842022。Baseball后段用精确加权连接计数补1082条，2822条原生前缀全部核验一致，720例SQLite对照通过。原候选与阈值保持固定。回执 `.runtime/wsp-card/plan-20261205-step2-sampling-r1/report.md`。
 
-MSCN联合编码覆盖TPC-DS23表87列与IMDB6表26列，37连接，输入维数1029/119/37。独立train4830、baseline_validation800、保护身份102639；角色SQL/UID/父来源交集为零，受保护记录没有基数字段。32条原生COUNT与投影一致。固定60轮与240轮候选分别冻结，原生/适配/重载预测差均0，逐位回滚通过。两版TPC-DS验证Q99为26639.87/30957.48，IMDB为3308467.92/5932350.38；训练误差下降，验证尾部仍有泛化问题。回执 `.runtime/wsp-card/mscn-joint-baseline-r1/report.md`。
+MSCN联合编码覆盖TPC-DS23表87列与IMDB6表26列，37连接，输入维数1029/119/37。独立train4830、baseline_validation800、保护身份102639；角色SQL/UID/父来源交集为零，受保护记录没有基数字段。32条原生COUNT与投影一致。固定60轮与240轮候选分别冻结，原生/适配/重载预测差均0，逐位回滚通过。两版TPC-DS验证Q99为26639.87/30957.48，IMDB为3308467.92/5932350.38；训练误差下降，验证尾部仍有泛化问题。两候选各800条独立CPU前向通过，分位数最大相对差分别9.51714e-7/7.79774e-6，符合预登记rtol1e-5、atol1e-6。回执 `.runtime/wsp-card/mscn-joint-baseline-r1/report.md`。
 
-五个V7真值单键重放拒绝在原快照5/5复现。200次既有尝试中，最佳强制回放已恢复聚合与连接布局，最后差异为14个Hash Join的Inner Unique true→false。当前客户端只保留普通分支的best差异，旧摘要因此停留在较早失败。未更改原生引擎或裁判源码。私有回执 `.runtime/wsp-card/replay-five-private-r1/report.md`。本轮3套V7均fast/wait停机，10个登记项目实例均已停止。
+五个V7真值单键重放拒绝在原快照5/5复现。200次既有尝试中，最佳强制回放已恢复聚合与连接布局，最后差异为14个Hash Join的Inner Unique true→false。原客户端只保留普通分支的best差异，旧摘要因此停留在较早失败。该捕获时点的源码与引擎保持原指纹，私有回执 `.runtime/wsp-card/replay-five-private-r1/report.md` 保留。
+
+用户随后批准pilot_client.py及两份相关测试。最近差异现覆盖强制分支，私有记录绑定设置。原生最小案例和供应源码确认pg_hint_plan强制SeqScan会清空indexlist，导致PG13唯一性证明丢失；成本200.62→310.76。新增候选仅省略已证明unique的Inner Hash Join内侧直接SeqScan提示，其余提示保留，完整物理比较继续生效。原V7最终measure五例5/5通过，差异0，历史基线成本及原候选SHA逐例一致。新增五例成本+0.0743%～+0.1606%，>5%改善0、>5%回退0。原91例加新5例合计96/96，成本下降>5%仍4/96，回退>5%为0/96。原引擎和历史资产未改，10个登记项目实例均fast/wait核验停机。回执 `.runtime/wsp-card/replay-repair-20261205-r1/report.md`，私有诊断目录 `.runtime/wsp-card/replay-five-diagnostics-r1/` 已封存。全量675项测试和17个子测试通过，零跳过。
+
+采样与MSCN六文件批次已提交b563dfd，两个目录final-integrity.json分别绑定76与198个文件，复算差异0。本次三文件重放修复随后独立验收。联合真值干预与分级门控仍需按改动前确认流程分批推进。
 
 ## 1. 环境与关键路径
 - 项目根目录：`/home/terryhsu/文档/Surgeon`
