@@ -304,3 +304,42 @@ def test_p1_complete_population_collision_gate_and_independent_symmetric_negativ
     assert rejected['groups']['over_join3orless']['matched_noncollision']>=48
     assert rejected['views']['negative']['capacity_qualified']
     assert any('collision fraction' in v for v in rejected['views']['positive']['reasons'])
+
+
+def test_original_negative_retains_colliding_clean_background_and_verifies_witnesses():
+    from math import log
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pytest
+    from tools import wsp_p1_same_db as p1
+
+    def row(truth, estimate):
+        record = SimpleNamespace(true_log_card=log(truth), num_joins=1,
+                                 aligned_feat_vec=np.array([0.]),
+                                 join_subgraph_sig='["test",["d","f"],[]]',
+                                 filter_cols_sig='[["d","pk"]]')
+        return SimpleNamespace(truth=truth, baseline=estimate, record=record,
+                               layout='same', table_count=2, example=None)
+
+    rows = {f'clean-{i}': row(1 if i % 2 else 100, 1 if i % 2 else 100)
+            for i in range(520)}
+    witnesses = []
+    for i in range(48):
+        target, partner = f'target-{i}', f'partner-{i}'
+        rows[target], rows[partner] = row(1, 25), row(100, 100)
+        witnesses.append(dict(target=target, partner=partner, mean_l1=0., log_truth_gap=log(100)))
+    view, evidence = p1._original_negative_view(rows, witnesses)
+    assert len(view.examples) == len(set(evidence['selected'])) == 512
+    assert evidence['eligible_clean'] == 520 and evidence['clean_background'] == 416
+    assert evidence['unique_matched_controls'] == 4 and evidence['hash_padding'] == 412
+    assert evidence['matched_endpoints'] == 96 and view.target_count == 96
+    assert evidence['collision_index_by_group'] == {'over_est_join3orless': 1.}
+    assert view.expected_conflicts == ((('d', 'f'), ('d.pk',)),)
+    assert view.selection_sha256 == p1._original_negative_view(rows, witnesses[::-1])[0].selection_sha256
+    with pytest.raises(ValueError, match='disjoint'):
+        p1._original_negative_view(rows, [witnesses[0], *witnesses])
+    with pytest.raises(ValueError, match='witness no longer matches'):
+        p1._original_negative_view(rows, [{**witnesses[0], 'log_truth_gap': 3}, *witnesses[1:]])
+    with pytest.raises(ValueError, match='512-row'):
+        p1._original_negative_view({s:r for s,r in rows.items() if not s.startswith('clean')}, witnesses)

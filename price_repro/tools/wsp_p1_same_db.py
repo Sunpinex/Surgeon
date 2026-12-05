@@ -146,11 +146,25 @@ def _p1_covariance(directory, pin, stats):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase',choices=('register','stats','golden','support','covariance'))
+    parser.add_argument('phase', choices=('register', 'stats', 'golden', 'support', 'covariance',
+                                         'register-negative', 'negative-view'))
     parser.add_argument('--directory',type=Path,default=DEFAULT_OUTPUT)
     parser.add_argument('--registration-sha256')
     args=parser.parse_args()
     directory=args.directory.resolve()
+    if args.phase in ('register-negative', 'negative-view'):
+        if directory == DEFAULT_OUTPUT.resolve():
+            parser.error('select a separate output directory for the original-rule negative arm')
+        policy = _original_negative_policy()
+        if args.phase == 'register-negative':
+            directory.mkdir(mode=0o700, parents=False, exist_ok=True)
+            print(_save_p1(directory/'registration.json', policy))
+        else:
+            if not args.registration_sha256:
+                parser.error('supply the registration SHA-256')
+            _, evidence = _load_original_negative(directory, args.registration_sha256)
+            print(_save_p1(directory/'view.json', evidence))
+        return
     if args.phase == 'stats':
         result=build_p1_golden_stats(ECONOMICS,PROVISION,directory/'golden-stats')
         print(result['stats_sha256'])
@@ -849,6 +863,119 @@ def read_p1_blind_view(directory, stats, kind, *, report, registration_sha256):
                 group_counts=counts,group_matched_counts=counts.copy() if kind=='positive' else dict.fromkeys(counts,0))
     if view.selection_sha256!=v['selected_sha256']:
         raise ValueError('blind view order differs from registered selection')
+    return view
+
+
+_R2_SUPPORT_REGISTRATION = '2c818de571285356ca35ff413063e523da7c1abd14d5b8a34daac9af3a6e787a'
+_R2_SUPPORT_OBSERVATIONS = '804877b53753305b0dfd294cf995facc7ed0e158dafbd3c16fe9806081fd5326'
+
+
+def _original_negative_policy():
+    """Register the operator's signed witnesses before building the separate diagnostic arm."""
+    from wsp_card.runs import gate1_local_surgery, gate2_assessment
+
+    sources = [Path(__file__), *(Path(module.__file__) for module in
+               (gate1_local_surgery, gate2_cohorts, gate2_assessment))]
+    inputs = {DEFAULT_OUTPUT/'registration.json': _R2_SUPPORT_REGISTRATION,
+              DEFAULT_OUTPUT/'p1-support-observations.json': _R2_SUPPORT_OBSERVATIONS,
+              ECONOMICS: _P1_GOLDEN_BASE_SHA, preflight.CHECKPOINT: preflight.WEIGHT_SHA}
+    for path, digest in inputs.items():
+        gate1_data._check(path, digest)
+    return {
+        'scope': 'TPC-DS support-only negative diagnostic, separate from R2 paired admission',
+        'inputs': {str(path): digest for path, digest in inputs.items()},
+        'sources': {str(path): gate1_data._digest(path) for path in sources},
+        'rows': 512, 'witness_pairs': 48,
+        'selection': 'all signed R2 endpoints; match two other clean rows within 0.5 log truth '
+                     'where available; pad with clean rows in original Day 5 background hash order',
+        'clean': 'absolute log cardinality error < 0.3',
+        'order': gate2_cohorts._ORDER, 'background_order': gate2_cohorts._BACKGROUND,
+        'collision': 'same join graph, filter columns, aligned layout; mean L1 < 0.03 and absolute log truth gap > 2',
+        'assessment': 'original signed collision indices and original nine negative session checks; at most eight steps',
+        'positive_admission': 'separate R2 registration, four groups of 48 matched targets',
+    }
+
+
+def _original_negative_view(rows, witnesses):
+    from wsp_card.runs.gate2_assessment import signed_collision_indices
+
+    targets = set()
+    conflict_counts = Counter()
+    for witness in witnesses:
+        left, right = witness['target'], witness['partner']
+        if left == right or targets.intersection((left, right)) or not {left, right} <= rows.keys():
+            raise ValueError('expected disjoint, present support witness endpoints')
+        a, b = rows[left], rows[right]
+        structure = gate2_cohorts._structure(a)
+        if (a.table_count <= 1 or structure != gate2_cohorts._structure(b)
+                or a.record.aligned_feat_vec.shape != b.record.aligned_feat_vec.shape):
+            raise ValueError('incomparable signed witness')
+        distance = float(np.abs(a.record.aligned_feat_vec - b.record.aligned_feat_vec).mean())
+        gap = abs(a.record.true_log_card - b.record.true_log_card)
+        if not (distance < .03 and gap > 2 and math.isclose(distance, witness['mean_l1'])
+                and math.isclose(gap, witness['log_truth_gap']) and gate2_cohorts._group(a)):
+            raise ValueError('signed high-error collision witness no longer matches observations')
+        targets.update((left, right))
+        conflict_counts[gate2_cohorts._relation_names(structure)] += 2
+    if len(targets) != 96:
+        raise ValueError('expected all 48 signed disjoint witness pairs')
+
+    clean = {sid for sid, row in rows.items()
+             if row.table_count > 1 and sid not in targets and gate2_cohorts._clean(row)}
+    lookup = gate2_cohorts._clean_lookup(rows, clean)
+    pairs = {sid: gate2_cohorts._matched_pair(rows[sid].record.true_log_card, lookup)
+             for sid in sorted(targets)}
+    matched = {sid for pair in pairs.values() for sid in pair}
+    selected = targets | matched
+    padding = gate2_cohorts._rank(clean - selected, gate2_cohorts._BACKGROUND)
+    if len(selected) > 512 or len(selected) + len(padding) < 512:
+        raise ValueError('cannot form an exact 512-row negative view')
+    selected.update(padding[:512-len(selected)])
+    counts = dict.fromkeys(gate2_cohorts.GROUP_IDS, 0)
+    matched_counts = counts.copy()
+    for sid, pair in pairs.items():
+        group = gate2_cohorts._group(rows[sid])
+        if group:
+            counts[group] += 1
+            matched_counts[group] += bool(pair)
+    expected = tuple(sorted(conflict_counts, key=lambda key: (-conflict_counts[key], key)))
+    view = gate2_cohorts._materialize(rows, selected, expected, target_count=len(targets),
+                matched_target_count=sum(bool(p) for p in pairs.values()), shared_clean_count=0,
+                group_counts=counts, group_matched_counts=matched_counts)
+    evidence = {
+        'selected': gate2_cohorts._rank(selected, gate2_cohorts._ORDER),
+        'selected_sha256': view.selection_sha256, 'selected_rows': len(selected),
+        'witness_pairs': len(witnesses), 'witness_endpoints': len(targets),
+        'eligible_clean': len(clean), 'matched_endpoints': view.matched_target_count,
+        'unique_matched_controls': len(matched), 'clean_background': len(selected-targets),
+        'hash_padding': len(selected-targets-matched), 'matched_pairs_by_endpoint': pairs,
+        'conflicting_structures': [{'tables': tables, 'filter_columns': cols}
+                                   for tables, cols in expected],
+        'group_counts': counts, 'group_matched_counts': matched_counts,
+        'collision_index_by_group': signed_collision_indices(view),
+    }
+    return view, json_compatible_p1(evidence)
+
+
+def _load_original_negative(directory, pin):
+    registered = Path(directory)/'registration.json'
+    gate1_data._check(registered, pin)
+    if preflight._json(registered) != _original_negative_policy():
+        raise ValueError('negative-arm source or registration changed')
+    data = preflight._json(DEFAULT_OUTPUT/'p1-support-observations.json')
+    if data['registration_sha256'] != _R2_SUPPORT_REGISTRATION:
+        raise ValueError('unexpected witness registration')
+    rows = _p1_rows(data['observations'], DatabaseStats.load(ECONOMICS))
+    view, evidence = _original_negative_view(rows, data['views']['negative']['witnesses'])
+    evidence['registration_sha256'] = pin
+    return view, evidence
+
+
+def read_original_negative(directory, *, registration_sha256):
+    """Rebuild the view from signed observations and verify its published membership."""
+    view, evidence = _load_original_negative(directory, registration_sha256)
+    if preflight._json(Path(directory)/'view.json') != evidence:
+        raise ValueError('published negative view differs from signed witness reconstruction')
     return view
 
 
