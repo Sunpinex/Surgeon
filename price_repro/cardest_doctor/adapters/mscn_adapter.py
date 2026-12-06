@@ -31,17 +31,21 @@ class MSCNConfig:
     hidden: int
     log_max: float
     encoding_id: str = ''
+    dropout: float = 0.0
 
 
 class MSCN(nn.Module):
-    def __init__(self, sample_dim, predicate_dim, join_dim, hidden=32, *, log_max, encoding_id=''):
+    def __init__(self, sample_dim, predicate_dim, join_dim, hidden=32, *, log_max, encoding_id='', dropout=0.0):
         super().__init__()
         if min(sample_dim, predicate_dim, join_dim, hidden, log_max) <= 0:
             raise ValueError('Dimensions and log_max must be positive')
-        self.config = MSCNConfig(sample_dim, predicate_dim, join_dim, hidden, float(log_max), encoding_id)
+        if not (0.0 <= float(dropout) < 1.0):
+            raise ValueError('dropout must lie in [0, 1)')
+        self.config = MSCNConfig(sample_dim, predicate_dim, join_dim, hidden, float(log_max), encoding_id, float(dropout))
         self.widths = (sample_dim, predicate_dim, join_dim)
         self.hidden = hidden
         self.log_max = float(log_max)
+        self._dropout = nn.Dropout(p=float(dropout)) if float(dropout) > 0.0 else nn.Identity()
         def encoder(width):
             return nn.Sequential(nn.Linear(width, hidden), nn.ReLU(), nn.Linear(hidden, hidden), nn.ReLU())
         self.sample_encoder = encoder(sample_dim)
@@ -55,7 +59,7 @@ class MSCN(nn.Module):
         for encoder, x, m in zip((self.sample_encoder,self.predicate_encoder,self.join_encoder), groups, masks):
             valid = m.unsqueeze(-1)
             pooled.append((encoder(x) * valid).sum(1) / valid.sum(1).clamp_min(1))
-        summary = self.hidden_layer(torch.cat(pooled, dim=1)).relu()
+        summary = self._dropout(self.hidden_layer(torch.cat(pooled, dim=1)).relu())
         return self.output(summary).squeeze(-1).sigmoid() * self.log_max, summary
 
 

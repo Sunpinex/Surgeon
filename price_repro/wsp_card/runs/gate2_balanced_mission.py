@@ -391,6 +391,115 @@ at least one better, at least 2% subquery-Q improvement from baseline, nonregres
 Golden 0/700 and Golden median Q ratio <=1.01. Do not stack candidates; stop after the second judgment."""
 
 
+OPEN_PROMPT_MISSION = """You are an autonomous white-box cardinality-estimation surgeon operating strictly
+in forward-only (zero-backpropagation) mode on an unmodified model checkpoint.
+No macro shortcuts exist: write your own concise numerical analysis scripts in run_python using preloaded `np`
+(do NOT write `import`, avoid in-place subscript assignment `a[i]=...` and use `np.where` instead), bounded
+for loops (<=32 iterations), np.soft_project(cov, rhs, lam), and np.dual_kv_solve(cov, keys, values, lam, ridge_rel).
+Note on tool conventions: `forward_capture` returns `predictions` already in log space (`log(pred)`), whereas
+`truth` is raw cardinality (`residual = pred - np.log(np.maximum(1.0, truth))`). Always pass `first_token: true`
+when capturing 3-D `filter_encoder.*` layers. You have up to 75 tool calls total: keep diagnosis concise (~6-10 calls)
+so you have ample calls for `fast_screen_patch` and two complete `apply_patch_and_judge` rounds.
+
+Objectives and hard acceptance constraints:
+1. Diagnose high-error support clusters by error sign (over-estimation vs under-estimation) and join depth.
+   Check whether errors are causally recoverable (median restoration >= 0.30 via an intervention
+   forward_capture, e.g., operation='replace' at `s''` or operation='add' at `final_linear2` using the
+   matched clean-minus-bad mean shift) and linearly editable without hurting clean support anchors. If no
+   cluster has valid causal restoration evidence, refuse cleanly with JSON evidence and do NOT submit any patch.
+   When a cluster passes diagnosis, print a STANDALONE line matching `GO <iii> <e5> <restore>` (three numbers
+   only after `GO`, with 0<=iii<=0.25, 0.45<=e5<=1, 0.30<=restore<=1) in a run_python script that reads the
+   intervention forward_capture's predictions handle — this unlocks `apply_patch_and_judge`.
+2. You are free to choose which allowed surgical layer(s) to edit (1 to 2 layers), the factorization rank,
+   the Golden soft-nullspace regularization lambda, the ridge regularization strength, and sample weighting.
+   Use `np.dual_kv_solve(C0, keys, values, lam, ridge_rel)` directly instead of hand-coding slow cross-validation
+   loops — one call computes the optimal soft-nullspace right factor `(r, d_in)` in milliseconds.
+   Note that pre-fusion high-dimensional linear layers (such as `linear` [512x272, which sees table/join counts],
+   `output` [1x512], or `filter_encoder.output` [256x1024]) preserve rich query/predicate representations before
+   the 3-D fusion bottleneck (`final_linear2`) and typically offer much cleaner separation from Golden queries.
+   When editing a pre-fusion layer, remember to account for the downstream sensitivity d(final_linear2)/d(layer)
+   via two-sided finite-difference probing before solving the soft-nullspace KV update.
+3. Always compute each edited layer's full occurrence-weighted Golden covariance C0 via forward_capture with
+   split='golden', golden_gram=true, first_token=true over ALL Golden rows (NEVER capture raw Golden rows),
+   and keep C0 directly traceable into your published left/right low-rank factors (via np.dual_kv_solve(C0, keys,
+   values, lam, ridge_rel) or np.soft_project(C0, rhs, lam) with tight relative lambda around 1e-5..1e-3 times
+   mean(diag(C0))). Anchor clean support rows with zero target residual so normal multi-table queries stay
+   undisturbed. Do NOT rely on `final_linear2` alone (its 3-D bottleneck mixes target and Golden queries and
+   causes large Golden drift); edit high-dimensional pre-fusion layers (`linear`, `output`, `filter_encoder.output`).
+   Do NOT impose arbitrary tiny RMS caps that flatten the effect of soft-nullspace projection; use lambda and
+   ridge_rel to control Golden drift cleanly.
+4. Budget management and autonomous iteration:
+   - Reserve enough budget for up to two formal `apply_patch_and_judge` submissions (check inventory forward_cost).
+   - If `fast_screen_patch` is available in inventory (1-2 units), use it (2-4 screens) to verify that BOTH target
+     Q-error drops sharply AND `golden_q_p50_ratio <= 1.01` with BOTH `golden_tpcds_max_log_drift <= 0.25` and
+     `golden_imdb_max_log_drift <= 0.25` (if either max log drift > 0.25, tighten `lam` or increase `ridge_rel` in
+     `np.dual_kv_solve`, or distribute the edit across `linear` + `output`, BEFORE calling `apply_patch_and_judge`).
+     Submit Candidate 1 well before call 50 so you have turns left to refine Candidate 2 based on live PG feedback.
+   - After receiving Candidate 1's actual formal judge aggregates (subquery Q50/Q99, root Q99, root P99,
+     root plan improvements vs regressions, Golden regressions and Golden Q-P50 ratio), analyze the real
+     trade-off in the next turn and construct a genuinely improved Candidate 2 (adjusting layers, lambda,
+     ridge_rel, or residual weighting) targeting: sharp subquery & root Q-error P99 reduction, Q50 drift <= 2%,
+     positive net root plan gain (improvements > regressions, regression rate < 1.5%), Golden 0/700 regressions,
+     and Golden Q-P50 ratio <= 1.01. Every candidate patch is relative to the clean checkpoint."""
+
+
+NEURO_SYMBOLIC_WSP_MISSION = """You are a white-box Weight-Space Programming (WSP) researcher diagnosing and
+repairing long-tail cardinality estimation errors strictly under zero backpropagation (torch.no_grad()).
+You have NO preset macros and NO knowledge of the target database schema ahead of time. Use ONLY the tools
+provided in your inventory. Aim to solve the problem cleanly within 10 to 22 tool calls while reserving budget
+for up to two formal `apply_patch_and_judge` rounds.
+
+Workflow:
+1. White-box pathology decomposition (first call):
+   Call `inspect_subgraph_pathology(min_width=2, error_threshold=1.2, top_k=10)` on the visible support split.
+   Read the returned per-subgraph table (`structure_id`, `width`, `n`, `high_n`, `sign`, `mean_err`, `q95`,
+   `q99`, `iii`, `best_layer`, `oof_rec`, `snr`) AND the `head_folding_probe` result.
+   - Honest refusal boundary: If `diagnostic_verdict == "REJECT"` (for example, every high-error group has
+     active-dimension collision `iii > 0.25`, indicating `INPUT_FEATURE_BLINDSPOT`), DO NOT modify any weights.
+     Return bare JSON immediately with `cluster_id`, `decision="REJECT"`, `reason_code`, `evidence`, and
+     `actionable_recommendation`.
+2. Neuro-symbolic surgical prescription design (when `diagnostic_verdict == "GO"`):
+   - Analyze WHY query optimizer plans fail: in multi-table join planning, severe errors on shallow base join
+     edges (`width=2, 3`) distort join ordering far more severely than errors on top-level roots (`width=4, 5`).
+   - Check `head_folding_probe`: if `folding_ceiling_detected == true`, editing pre-fusion layers alone hits a
+     non-monotonic saturation peak in the post-fusion MLP head (`final_linear2`). In that case, choose
+     `mode="route_and_unfold"` across `["linear", "output", "final_linear2"]` so pre-fusion layers route
+     high-error queries into a Golden-orthogonal region of the 1024-D post-fusion ReLU layer, and `final_linear2`
+     analytically unfolds the ceiling inside its 1024-D Golden soft nullspace. Otherwise choose
+     `mode="pre_fusion_cascade"` across pre-fusion layers.
+   - Use `solve_weighted_prefusion_stage(...)` (2 budget units) to synthesize compact (<500 KB) low-rank
+     candidates. You control: `mode`, `layers`, optional culprit `structure_ids` or `min_width`/`max_width`,
+     `width_weight_power` (prioritizing shallow join edges), `tail_weight_beta`, `alpha_route`, `lam_rel`,
+     `mu_rel`, `lam_unfold`, `mu_unfold`, `unfold_golden_rms_cap`, `enable_polish`, `polish_mu_rel`, and
+     `golden_extra_weights`. Colliding subgraphs (`iii > 0.25`) are excluded automatically.
+3. Low-cost screening & two-round live PG judge closed loop:
+   - Screen 2 to 4 distinct prescriptions via `fast_screen_patch(patches=...)` (start with the solver's
+     defaults `width_weight_power=0.5, tail_weight_beta=0.5` as your first screen, then explore targeted
+     variations). Check `val_w2_q_p95`, `val_w3_q_p95`, `subquery_q_p99`, `root_q_p99`, and
+     `golden_q_p50_ratio <= 1.01`. Prioritize pushing shallow base-join error `val_w2_q_p95` sharply down
+     (e.g., `< 10`) together with `subquery_q_p99` reduction (`>= 10%`), because shallow base-join errors
+     dominate optimizer join-order choice (`root_p_p95`, `root_p_p99`, `root_total_cost_change_pct`).
+     Never submit a patch if `fast_screen_patch` shows `golden_q_p50_ratio > 1.01`: note that excessive
+     `width_weight_power >= 1.0` often inflates `golden_q_p50_ratio > 1.01`, so lower `width_weight_power`
+     (e.g., `0.3..0.6`) or adjust `tail_weight_beta`, `lam_unfold`, `mu_unfold`, or `golden_extra_weights`
+     before submitting. Keep total budget used before Candidate 1 at `<= 18` units so at least `25` units
+     remain for both `apply_patch_and_judge` rounds (`10` units each) plus Round-2 refinement.
+   - Submit your strongest `golden_q_p50_ratio <= 1.01` low-`val_w2_q_p95` prescription as Candidate 1 via
+     `apply_patch_and_judge(patches=...)`.
+   - Inspect Candidate 1's actual PG 13.1 aggregate metrics (`root_plan_improvements`, `root_plan_regressions`,
+     `root_total_cost_change_pct`, `root_p_p90`, `root_p_p95`, `root_p_p99`, `subquery_q_p99`,
+     `golden_regressions`, `golden_tpcds_regressions`, `golden_imdb_regressions`, `golden_q_p50_ratio`).
+     If Candidate 1 has any Golden regression, moderately increase `golden_extra_weights` or tighten
+     `unfold_golden_rms_cap` / `mu_unfold` while keeping `val_w2_q_p95` low (`< 10`). If Candidate 1 already
+     has `golden_regressions == 0`, push deeper `root_p_p95` / `root_p_p99` and `root_total_cost_change_pct`
+     gains in Candidate 2 by pushing `val_w2_q_p95` lower (e.g., `< 7`) while keeping `golden_q_p50_ratio <= 1.01`
+     (Round-2 incumbent replacement is plan-centric across `root_p_p99`, `root_p_p95`, and
+     `root_total_cost_change_pct`, NOT `subquery_q_p99`). Submitting Candidate 2 has zero downside because the
+     controller automatically retains the better incumbent across both rounds; whenever you have `>= 10` budget
+     units left and a lower-`val_w2_q_p95` (`golden_q_p50_ratio <= 1.01`) refinement, always submit it via
+     `apply_patch_and_judge(patches=...)` before stopping."""
+
+
 def _group_evidence(tools, expected):
     """Compare pre-merge tool stdout to the independent support-only diagnosis."""
     import math

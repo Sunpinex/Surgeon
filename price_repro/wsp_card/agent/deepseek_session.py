@@ -19,6 +19,7 @@ from .deepseek import DeepSeekError
 _MAX_PUBLIC_BYTES = 3000
 _MAX_ARGUMENT_BYTES = 256 * 1024
 _MAX_CALLS = 40
+_MAX_OPEN_PROMPT_CALLS = 80
 _MAX_PROVIDER_RETRIES = 3
 _MAX_ROWS = 45 * 1024
 _CHECKS = {"numeric_integrity", "validation_improved", "golden_safe", "compact_static"}
@@ -65,15 +66,18 @@ TOOLS = [
               "golden_gram": _BOOL,
               "first_token": _BOOL,
           }, "split", "row_indices", "layers")),
-    _tool("run_python", f"Run straight-line numerical expressions, at most {_MAX_NODES} syntax nodes. "
-          "Use assignments, indexing, arithmetic and allowlisted np or torch calls. "
+    _tool("run_python", f"Run bounded numerical scripts, at most {_MAX_NODES} syntax nodes. "
+          "Use assignments, indexing, arithmetic, bounded for loops (<=32 iterations via range or short tuples), "
+          "and allowlisted np or torch calls. "
           "With handles {'x':'h1'}, x, STORE['x'] and STORE['h1'] read the declared array. Local assignments "
           "shadow bare aliases; exact STORE aliases take precedence. Print shapes or scalar aggregates over "
           "multiple elements. Use publish('name', array) "
           "for selected rows, group IDs, and other intermediate results. np.where(mask)[0] selects indices, "
-          "and np.where(mask, a, b) selects values. Use np.square for squaring, parenthesized comparisons with "
-          "& and |, and np.where(np.eye(n)>0, value, x) to replace a diagonal without mutation. "
-          "A published integer-valued row index handle can be used for array indexing. "
+          "and np.where(mask, a, b) selects values. "
+          "Use np.soft_project(cov, rhs, lam) [cov:(d,d), rhs:(d,k) or (d,), scalar lam>0 -> lam*(cov+lam*I)^(-1)@rhs] "
+          "and np.dual_kv_solve(cov, keys, values, lam, ridge_rel) [cov:(d_in,d_in), keys:(d_in,n), values:(r,n), "
+          "scalar lam>0, scalar ridge_rel>0 -> returns right factor (r,d_in) minimizing ||right@keys - values||^2 "
+          "in the soft nullspace of cov; pair with left:(d_out,r) so delta = left @ right]. "
           "Array methods: " + ", ".join(sorted(_ARRAY_METHODS)) + ". "
           "Use len for array length and bool, float, int, min, max or round for scalar values. "
           "Pass a literal list or tuple of arrays to "
@@ -97,7 +101,77 @@ TOOLS = [
               }}, "patches"),
           ]}),
 ]
-_PARAMETERS = {tool["function"]["name"]: tool["function"]["parameters"] for tool in TOOLS}
+_PATCH_SCHEMA = {
+    "anyOf": [
+        _object({"layer": _LAYER, "left": _HANDLE, "right": _HANDLE}, "layer", "left", "right"),
+        _object({"patches": {
+            "type": "array", "minItems": 1, "maxItems": 4,
+            "items": _object({"layer": _LAYER, "left": _HANDLE, "right": _HANDLE}, "layer", "left", "right"),
+        }}, "patches"),
+    ]
+}
+FAST_SCREEN_TOOL = _tool(
+    "fast_screen_patch",
+    "Run a low-cost (1-2 budget units) aggregate cluster validation and Golden drift screen on a candidate "
+    "single- or multi-layer low-rank patch without consuming a formal judge attempt; always rolls back weights.",
+    _PATCH_SCHEMA,
+)
+INSPECT_PATHOLOGY_TOOL = _tool(
+    "inspect_subgraph_pathology",
+    "Pure-forward white-box pathology probe strictly on the visible support split (1 budget unit). "
+    "Groups support subqueries by (width, structure_id), reporting sample counts, signed mean log error, "
+    "Q95/Q99, active-dimension collision index III, best pre-fusion linear editability (OOF recovery & SNR), "
+    "and a post-fusion head folding ceiling probe. Returns diagnostic_verdict ('GO' or 'REJECT'). "
+    "A 'GO' verdict authorizes surgical editing and apply_patch_and_judge.",
+    _object({
+        "min_width": {"type": "integer", "minimum": 1, "maximum": 10},
+        "error_threshold": {"type": "number", "minimum": 0.1, "maximum": 10.0},
+        "top_k": {"type": "integer", "minimum": 1, "maximum": 12},
+    }),
+)
+SOLVE_WEIGHTED_TOOL = _tool(
+    "solve_weighted_prefusion_stage",
+    "Run deterministic zero-backprop float64 closed-form surgery strictly under torch.no_grad() (2 budget units) "
+    "and publish compact (<500 KB) float32 low-rank factor handles into STORE ready for fast_screen_patch and "
+    "apply_patch_and_judge; always rolls back weights. Supports two modes: "
+    "'pre_fusion_cascade' (edits the adapter's default or selected linear layers sequentially) and "
+    "'route_and_unfold' (3 layers [upstream, routing, unfold] to route "
+    "high-error subqueries out of the Golden subspace and unfold non-monotonic fusion head ceilings). "
+    "Parameter definitions and defaults (all optional): "
+    "alpha_route (default -3.5): signed routing gain target_q = base_q + alpha_route*(true_log-base_log); "
+    "negative values route under-estimated queries below the Golden output range into the 1024-D ReLU nullspace; "
+    "lam_rel (default 8e-6, typical 2e-6..1e-4): relative Golden soft-nullspace scale for pre-fusion layers; "
+    "mu_rel (default 0.18, typical 0.10..0.30): pre-fusion ridge strength; "
+    "lam_unfold (default 1e-6, typical 5e-7..1e-5; avoid >1e-4 which breaks Golden nullspace protection): "
+    "relative Golden soft-nullspace scale for unfold_layer; "
+    "mu_unfold (default 0.05, typical 0.04..0.12): unfold ridge strength; "
+    "width_weight_power (default 0.5), tail_weight_beta (default 0.5), enable_polish (default false; true can "
+    "tighten w3/P99 further but may increase Golden drift unless polish_mu_rel >= 0.15 and unfold_golden_rms_cap is set), "
+    "golden_extra_weights (default 3.0), rank (default 16).",
+    _object({
+        "mode": {"type": "string", "enum": ["route_and_unfold", "pre_fusion_cascade"]},
+        "layers": {"anyOf": [{"type": "array", "items": _LAYER, "minItems": 1, "maxItems": 4, "uniqueItems": True}, _NULL]},
+        "structure_ids": {"anyOf": [{"type": "array", "items": _ROW, "minItems": 1, "maxItems": 16, "uniqueItems": True}, _NULL]},
+        "min_width": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 10}, _NULL]},
+        "max_width": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 10}, _NULL]},
+        "sign_filter": {"anyOf": [{"type": "string", "enum": ["over", "under"]}, _NULL]},
+        "width_weight_power": {"type": "number", "minimum": 0.0, "maximum": 4.0},
+        "tail_weight_beta": {"type": "number", "minimum": 0.0, "maximum": 5.0},
+        "alpha_route": {"type": "number", "minimum": -8.0, "maximum": 8.0},
+        "lam_rel": {"type": "number", "minimum": 1e-8, "maximum": 1.0},
+        "mu_rel": {"type": "number", "minimum": 1e-4, "maximum": 5.0},
+        "lam_unfold": {"type": "number", "minimum": 1e-8, "maximum": 1.0},
+        "mu_unfold": {"type": "number", "minimum": 1e-4, "maximum": 5.0},
+        "unfold_golden_rms_cap": {"anyOf": [{"type": "number", "minimum": 0.005, "maximum": 1.0}, _NULL]},
+        "enable_polish": _BOOL,
+        "polish_mu_rel": {"type": "number", "minimum": 1e-4, "maximum": 5.0},
+        "rank": {"type": "integer", "minimum": 1, "maximum": 32},
+        "golden_extra_weights": {"type": "number", "minimum": 0.5, "maximum": 20.0},
+    }),
+)
+TOOLS_WITH_FAST_SCREEN = [*TOOLS, FAST_SCREEN_TOOL]
+TOOLS_NEURO_SYMBOLIC = [*TOOLS, FAST_SCREEN_TOOL, INSPECT_PATHOLOGY_TOOL, SOLVE_WEIGHTED_TOOL]
+_PARAMETERS = {tool["function"]["name"]: tool["function"]["parameters"] for tool in TOOLS_NEURO_SYMBOLIC}
 _TYPES = {"array": list, "boolean": bool, "integer": int, "null": type(None), "object": dict, "string": str}
 _CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _GO = re.compile(r"GO\s+(\S+)\s+(\S+)\s+(\S+)")
@@ -173,9 +247,10 @@ def _arguments(name, raw):
     return None
 
 
-def _request(client, messages, *, tools_enabled=True):
+def _request(client, messages, *, tools_enabled=True, tool_schema=None):
+    active_tools = TOOLS if tool_schema is None else tool_schema
     try:
-        message = client.complete(list(messages), TOOLS if tools_enabled else [])
+        message = client.complete(list(messages), active_tools if tools_enabled else [])
     except DeepSeekError as error:
         http_status, error_code, phase = error.http_status, error.code, error.phase
     except Exception:
@@ -212,15 +287,15 @@ def _request(client, messages, *, tools_enabled=True):
     raise DeepSeekError("DeepSeek completion failed", http_status=http_status, code=error_code, phase=phase)
 
 
-def _request_with_retry(client, messages, retries, *, allow_retry=True, tools_enabled=True):
+def _request_with_retry(client, messages, retries, *, allow_retry=True, tools_enabled=True, tool_schema=None):
     try:
-        return _request(client, messages, tools_enabled=tools_enabled)
+        return _request(client, messages, tools_enabled=tools_enabled, tool_schema=tool_schema)
     except DeepSeekError as error:
         if not allow_retry or not error.retryable or len(retries) >= _MAX_PROVIDER_RETRIES:
             raise
         retries.append(error.code or "http_error")
     sleep(2 ** (len(retries) - 1))
-    return _request(client, messages, tools_enabled=tools_enabled)
+    return _request(client, messages, tools_enabled=tools_enabled, tool_schema=tool_schema)
 
 
 def _tool_message(call, content):
@@ -418,17 +493,33 @@ def _refusal_instruction(groups):
 
 
 def _run(sandbox, client, stream, mission, inventory, max_calls, program_resolver=None):
+    fwd_cost_init = inventory.get("forward_cost") or {}
+    if "inspect_subgraph_pathology" in fwd_cost_init:
+        sys_prompt = (
+            "Use only the local sandbox tools provided in your tool definitions. "
+            "Start diagnosis by calling inspect_subgraph_pathology on the visible support split. "
+            "If diagnostic_verdict is 'REJECT', do NOT modify any weights and return exactly one JSON object "
+            "beginning with { and ending with }. "
+            "If diagnostic_verdict is 'GO', surgical editing is authorized: use solve_weighted_prefusion_stage "
+            "(and optionally forward_capture/run_python for deeper white-box checks) to design compact (<500 KB) "
+            "low-rank patches strictly under zero backpropagation, screen them via fast_screen_patch, and submit "
+            "via apply_patch_and_judge."
+        )
+    else:
+        sys_prompt = (
+            "Use only the four local tools for the task. Tool data stays behind handles. "
+            "Use straight-line vectorized analysis with prebound np and torch. Limit each script to assignments, "
+            "indexing, allowlisted numeric calls, print and publish. For example, with handles {'sample':'h1'}, "
+            "code can be `print(sample.shape, np.mean(sample))`. Declare inputs on every call. Publish intermediate "
+            "arrays for later steps. Start support diagnosis by capturing all support rows with layers:[]. "
+            "When stopping with a refusal, put exactly one JSON object in the assistant message content. "
+            "Begin the content with { and end it with }. "
+            "Before proposing a merge, record Go evidence from a successful support replacement. Read its prediction "
+            "handle and use print('GO', III, E5, restore) in the same run_python "
+            "call to report III <= 0.25, E5 >= 0.45, and restoration >= 0.30 as fractions."
+        )
     messages = [
-        {"role": "system", "content": "Use only the four local tools for the task. Tool data stays behind handles. "
-         "Use straight-line vectorized analysis with prebound np and torch. Limit each script to assignments, "
-         "indexing, allowlisted numeric calls, print and publish. For example, with handles {'sample':'h1'}, "
-         "code can be `print(sample.shape, np.mean(sample))`. Declare inputs on every call. Publish intermediate "
-         "arrays for later steps. Start support diagnosis by capturing all support rows with layers:[]. "
-         "When stopping with a refusal, put exactly one JSON object in the assistant message content. "
-         "Begin the content with { and end it with }. "
-         "Before proposing a merge, record Go evidence from a successful support replacement. Read its prediction "
-         "handle and use print('GO', III, E5, restore) in the same run_python "
-         "call to report III <= 0.25, E5 >= 0.45, and restoration >= 0.30 as fractions."},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": mission + "\n\nLocal sandbox inventory: " + _json(inventory)[0]},
     ]
     count = rounds = 0
@@ -442,14 +533,30 @@ def _run(sandbox, client, stream, mission, inventory, max_calls, program_resolve
     judge_rounds = []
     directory = Path(stream.name).parent
     if dual:
+        has_fast_screen = "fast_screen_patch" in (inventory.get("forward_cost") or {})
+        feedback_clause = (
+            "Formal PG plan and validation judgment is available through apply_patch_and_judge, "
+            "and cheap aggregate Q-error screening is available through fast_screen_patch."
+            if has_fast_screen
+            else "In this mode validation feedback is available only through apply_patch_and_judge."
+        )
+        if "inspect_subgraph_pathology" in fwd_cost_init:
+            replace_clause = (
+                "An eligible incumbent is saved locally. The revision replaces it if it strictly improves "
+                "root P-error P99, root P-error P95, or root_total_cost_change_pct without regressing any of them "
+                "(or strictly improves subquery_q_p99/root_p_p99), with zero Golden regressions and all gates satisfied."
+            )
+        else:
+            replace_clause = (
+                "An eligible incumbent is saved locally. The revision replaces it only if neither validation "
+                "subquery Q-error P99 nor root P-error P99 increases and at least one decreases, "
+                "with zero Golden regressions and all existing gates satisfied."
+            )
         messages[0]["content"] += (
             " You have up to two judged complete patch proposals. Submit the first proposal as the last call "
-            "of its turn. Both are evaluated on clean weights. In this mode validation feedback is "
-            "available only through apply_patch_and_judge. After reading the first aggregate score, "
+            "of its turn. Both are evaluated on clean weights. " + feedback_clause + " After reading the first aggregate score, "
             "you can stop or submit a full revision in a later turn. All previous handles remain available. "
-            "An eligible incumbent is saved locally. The revision replaces it only if neither validation "
-            "subquery Q-error P99 nor root P-error P99 increases and at least one decreases, "
-            "with zero Golden regressions and all existing gates satisfied."
+            + replace_clause
         )
 
     def finish(reason, final_text="", **details):
@@ -477,9 +584,20 @@ def _run(sandbox, client, stream, mission, inventory, max_calls, program_resolve
         if refusal_turn is not None:
             refusal_turn["provider_round"] = rounds
         try:
+            fwd_cost = inventory.get("forward_cost") or {}
+            if "inspect_subgraph_pathology" in fwd_cost:
+                active_schema = [
+                    tool for tool in TOOLS_NEURO_SYMBOLIC
+                    if tool["function"]["name"] != "fast_screen_patch" or "fast_screen_patch" in fwd_cost
+                ]
+            elif "fast_screen_patch" in fwd_cost:
+                active_schema = TOOLS_WITH_FAST_SCREEN
+            else:
+                active_schema = TOOLS
             message, calls = _request_with_retry(client, messages, retries,
                                                   tools_enabled=refusal_turn is None,
-                                                  allow_retry=not step_limit or rounds + len(retries) < step_limit)
+                                                  allow_retry=not step_limit or rounds + len(retries) < step_limit,
+                                                  tool_schema=active_schema)
         except DeepSeekError as error:
             detail = {"http_status": error.http_status} if type(error.http_status) is int else {}
             if error.code is not None:
@@ -519,6 +637,8 @@ def _run(sandbox, client, stream, mission, inventory, max_calls, program_resolve
             if name == "run_python" and isinstance(raw_result, dict) and raw_result.get("code") == "analysis_rejected":
                 fallback = "Use straight-line expressions, print aggregates, and publish arrays as handles."
                 raw_result = {**raw_result, "hint": _ANALYSIS_HINTS.get(raw_result.get("analysis_reason"), fallback)}
+            if isinstance(raw_result, dict) and "fast_screen_patch" in (inventory.get("forward_cost") or {}):
+                raw_result = {**raw_result, "calls_remaining": max_calls - count}
             result, content = _bounded_receipt(sandbox, raw_result)
             _trace(stream, "tool", call=count, name=name if name in _PARAMETERS else "unknown", arguments=arguments,
                    result=result, **({"provider_round": rounds} if dual else {}),
@@ -543,10 +663,13 @@ def _run(sandbox, client, stream, mission, inventory, max_calls, program_resolve
             if result.get("status") == "ok" and arguments is not None:
                 intervention = arguments.get("intervention")
                 if (name == "forward_capture" and arguments["split"] == "support" and intervention is not None
-                        and intervention["operation"] == "replace" and _valid(result.get("predictions"), _HANDLE)):
+                        and intervention["operation"] in ("replace", "add")
+                        and _valid(result.get("predictions"), _HANDLE)):
                     replaced_predictions.add(result["predictions"])
                 if name == "run_python" and not go:
                     go = _go_evidence(arguments, result, replaced_predictions)
+                if name == "inspect_subgraph_pathology" and not go and result.get("diagnostic_verdict") == "GO":
+                    go = True
             messages.append(_tool_message(call, content))
             if program_resolver is None or result.get("status") != "ok" or arguments is None:
                 continue
@@ -577,8 +700,15 @@ def _run(sandbox, client, stream, mission, inventory, max_calls, program_resolve
 
 def run_deepseek(sandbox, client, *, trace_path, mission, max_calls=30, patch_path=None, program_resolver=None):
     """Run a fresh sandbox session, recording bounded local receipts and any approved patch."""
-    if type(max_calls) is not int or not 1 <= max_calls <= _MAX_CALLS:
-        raise ValueError("tool call limit must be an integer from 1 to 40")
+    inventory = sandbox.describe()
+    fwd_cost = inventory.get("forward_cost") or {}
+    call_cap = (
+        _MAX_OPEN_PROMPT_CALLS
+        if ("fast_screen_patch" in fwd_cost or "solve_weighted_prefusion_stage" in fwd_cost)
+        else _MAX_CALLS
+    )
+    if type(max_calls) is not int or not 1 <= max_calls <= call_cap:
+        raise ValueError(f"tool call limit must be an integer from 1 to {call_cap}")
     if type(mission) is not str or not mission.strip():
         raise ValueError("a nonempty surgery mission is required")
     if sandbox.committed_patch_bytes is not None:
@@ -589,7 +719,6 @@ def run_deepseek(sandbox, client, *, trace_path, mission, max_calls=30, patch_pa
         raise ValueError("trace and patch paths must be distinct")
     if os.path.lexists(patch_path):
         raise FileExistsError("the requested patch output already exists")
-    inventory = sandbox.describe()
     dual = inventory.get("max_judge_attempts") == 2
     if dual and any(os.path.lexists(trace_path.parent / f"attempt-{i}.zip") for i in (1, 2)):
         raise FileExistsError("the requested attempt archive already exists")

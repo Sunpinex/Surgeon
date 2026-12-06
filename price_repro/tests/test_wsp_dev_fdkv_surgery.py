@@ -378,3 +378,45 @@ def test_offline_exact_control_runs_both_real_native_arms_on_independent_weights
     for receipt in result["patches"].values():
         path = tmp_path / receipt["file"]
         assert sha256(path.read_bytes()).hexdigest() == receipt["sha256"] and set(surgery.load_lowrank_patch(path)) == {layer,"final_linear2"}
+
+
+def test_pre_fusion_sequential_and_no_soft_nullspace_ablation(tmp_path):
+    from wsp_card.runs.dev_fdkv_surgery import (
+        PreFusionStageConfig,
+        fit_pre_fusion_sequential,
+        load_lowrank_patch,
+        save_lowrank_patch,
+    )
+
+    adapter = _SyntheticAdapter()
+    rows, golden, weights = _synthetic_dataset(adapter)
+    before = {name: mod.weight.detach().clone() for name, mod in adapter.get_surgical_targets().items()}
+
+    deltas_p, metas_p = fit_pre_fusion_sequential(
+        adapter, rows, golden, weights,
+        [
+            PreFusionStageConfig(layer="ffn", rank=4, lam_rel=1e-3, mu_rel=0.2, use_soft_nullspace=True),
+            PreFusionStageConfig(layer="head", rank=1, lam_rel=1e-3, mu_rel=0.2, use_soft_nullspace=True),
+        ],
+        head_layer="head", batch_size=16,
+    )
+    deltas_nop, metas_nop = fit_pre_fusion_sequential(
+        adapter, rows, golden, weights,
+        [
+            PreFusionStageConfig(layer="ffn", rank=4, lam_rel=1e-3, mu_rel=0.2, use_soft_nullspace=False),
+        ],
+        head_layer="head", batch_size=16,
+    )
+    # Weights must be cleanly restored after sequential fitting
+    for name, mod in adapter.get_surgical_targets().items():
+        assert torch.equal(mod.weight, before[name])
+    assert set(deltas_p) == {"ffn", "head"} and len(metas_p) == 2
+    assert metas_p[0]["lam"] > 0.0 and metas_nop[0]["lam"] == 0.0
+    assert not torch.allclose(deltas_p["ffn"], deltas_nop["ffn"])
+
+    patch_path = tmp_path / "pre_fusion.pt"
+    receipt = save_lowrank_patch(patch_path, deltas_p)
+    assert 0 < receipt["bytes"] < 500_000
+    reloaded = load_lowrank_patch(patch_path)
+    assert set(reloaded) == {"ffn", "head"}
+

@@ -54,6 +54,8 @@ class _PersistentHTTPS:
     def open(self, request, timeout):
         if request.full_url != f"https://{_HOST}{_CHAT_PATH}" or timeout != _TIMEOUT_SECONDS:
             raise ValueError("unexpected DeepSeek request target or timeout")
+        if self._connection is None:
+            self._connection = HTTPSConnection(_HOST, timeout=_TIMEOUT_SECONDS, context=ssl.create_default_context())
         self._connection.request(request.get_method(), _CHAT_PATH, body=request.data, headers=dict(request.header_items()))
         response = self._connection.getresponse()
         if not 200 <= response.status < 300:
@@ -62,7 +64,9 @@ class _PersistentHTTPS:
         return response
 
     def close(self):
-        self._connection.close()
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
 
 
 def _transport_code(error):
@@ -130,8 +134,12 @@ class DeepSeekClient:
     model = "deepseek-flash"
     endpoint = f"https://{_HOST}{_CHAT_PATH}"
 
-    def __init__(self, api_key, *, opener=None):
+    def __init__(self, api_key, *, opener=None, model=None):
         self._api_key = _key_value(api_key)
+        if model is not None:
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("model must be a nonempty string")
+            self.model = model.strip()
         if opener is None:
             proxies = getproxies()
             opener = build_opener(_NoRedirect) if proxies.get("https") or proxies.get("all") else _PersistentHTTPS()
@@ -142,10 +150,10 @@ class DeepSeekClient:
             self._opener.close()
 
     @classmethod
-    def from_settings(cls, key_file=None):
+    def from_settings(cls, key_file=None, *, model=None):
         if key_file is None and os.environ.get("DEEPSEEK_API_KEY"):
-            return cls(os.environ["DEEPSEEK_API_KEY"])
-        return cls(_read_key(DEFAULT_KEY_FILE if key_file is None else key_file))
+            return cls(os.environ["DEEPSEEK_API_KEY"], model=model)
+        return cls(_read_key(DEFAULT_KEY_FILE if key_file is None else key_file), model=model)
 
     def complete(self, messages, tools):
         payload = {"model": self.model, "messages": messages,

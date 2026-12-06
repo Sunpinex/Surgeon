@@ -683,3 +683,105 @@ def test_opt_in_budgets_and_blind_negative_step_bound(tmp_path):
     result = run_deepseek(box, Client(), trace_path=trace, mission="Synthetic refusal.", max_calls=40)
     assert result["status"] == "refusal_step_limit" and result["calls"] == 7 and result["rounds"] == 8
     assert not list(tmp_path.glob("*.zip")) and not list(tmp_path.glob("*.pt"))
+
+
+def test_fast_screen_patch_charges_low_budget_and_rolls_back():
+    seen_calls = []
+
+    def screen(adapter, patch_bytes):
+        seen_calls.append(patch_bytes)
+        return {"subquery_q_p99": 42.5, "golden_q_p50_ratio": 1.003}
+
+    box, adapter, judge = build(max_units=20, fast_screen_fn=screen, fast_screen_cost=2)
+    assert box.describe()["forward_cost"]["fast_screen_patch"] == 2
+    patch = factors(box)
+    before = box.budget["used"]
+    res = box.fast_screen_patch(layer="t", **patch)
+    assert res["status"] == "ok"
+    assert res["summary"]["subquery_q_p99"] == 42.5
+    assert box.budget["used"] == before + 2
+    assert len(seen_calls) == 1
+    assert judge.evaluations == 0
+    # Unconditional rollback must preserve original weights bit-for-bit
+    assert torch.equal(adapter.layer.weight, adapter.initial)
+
+
+def test_neuro_symbolic_pathology_and_solver_tools_work_end_to_end(tmp_path):
+    from tests.test_wsp_pipeline import _PreFusionToyAdapter, _PreFusionToyModel, _make_positive_toy_dataset
+
+    torch.manual_seed(61)
+    adapter = _PreFusionToyAdapter(_PreFusionToyModel())
+    rows, golden_x, golden_occ = _make_positive_toy_dataset(adapter, seed=61)
+    before = {k: v.weight.detach().clone() for k, v in adapter.get_surgical_targets().items()}
+
+    class _DualJudge:
+        preview_rows = 64
+        judge_rows = 1024
+
+        def preview(self, hook_fns):
+            return {"status": "rejected", "numeric_integrity": True}
+
+        def evaluate(self, patch_bytes):
+            return {
+                "status": "verified",
+                "checks": _CHECKS.copy(),
+                "score": {
+                    "subquery_q_p99": 8.0, "baseline_subquery_q_p99": 30.0,
+                    "root_q_p99": 7.0, "baseline_root_q_p99": 32.0,
+                    "root_p_p99": 1.1, "baseline_root_p_p99": 2.1,
+                    "golden_regressions": 0, "golden_count": 700, "golden_q_p50_ratio": 1.0,
+                },
+            }
+
+    structs = np.zeros(len(rows), dtype=np.float64)
+    box = SurgerySandbox(
+        adapter,
+        support=[r.example for r in rows],
+        golden=golden_x,
+        judge=_DualJudge(),
+        max_units=30,
+        allowed_layers=("linear", "output", "final_linear2"),
+        support_truth=np.array([r.truth for r in rows], dtype=np.float64),
+        golden_occurrences=np.array(golden_occ, dtype=np.float64),
+        support_metadata={"structure": structs},
+        support_structures={0: {"tables": ["t1", "t2"], "filter_columns": ["c1"]}},
+        write_authorized=True,
+        max_judge_attempts=2,
+        support_rows=rows,
+    )
+    inv = box.describe()
+    assert inv["forward_cost"]["inspect_subgraph_pathology"] == 1
+    assert inv["forward_cost"]["solve_weighted_prefusion_stage"] == 2
+
+    # 1. Inspect pathology returns GO
+    path_res = box.inspect_subgraph_pathology(min_width=2, error_threshold=1.2, top_k=6)
+    assert path_res["status"] == "ok"
+    assert path_res["diagnostic_verdict"] == "GO"
+    assert len(path_res["groups"]) >= 1
+    assert path_res["groups"][0]["iii"] == 0.0
+
+    # 2. Solve weighted pre-fusion cascade returns valid compact low-rank handles & rolls back
+    solve_res = box.solve_weighted_prefusion_stage(
+        mode="pre_fusion_cascade",
+        layers=["linear", "output"],
+        width_weight_power=1.0,
+        tail_weight_beta=0.5,
+        lam_rel=1e-4,
+        mu_rel=0.15,
+        rank=4,
+    )
+    assert solve_res["status"] == "ok"
+    assert 0 < solve_res["patch_bytes"] < 500_000
+    assert len(solve_res["patches"]) == 2
+    for name, layer in adapter.get_surgical_targets().items():
+        assert torch.equal(layer.weight, before[name])
+
+    # 3. Published solver factors pass FactorLineage and dual apply_patch_and_judge!
+    judge_res = box.apply_patch_and_judge(patches=solve_res["patches"])
+    assert judge_res["status"] == "incumbent"
+    assert box.incumbent is not None
+    # Weights remain clean until finalize_selection
+    for name, layer in adapter.get_surgical_targets().items():
+        assert torch.equal(layer.weight, before[name])
+
+

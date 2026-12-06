@@ -29,10 +29,13 @@ _MAX_PUBLISHED = 16
 _MAX_INPUT_BYTES = 64 * 1024**2
 _MAX_LOCAL_BYTES = 96 * 1024**2
 _MAX_PUBLISH_BYTES = 32 * 1024**2
-_MAX_MATRIX_WORK = 600_000_000
-_MAX_DECOMPOSITION_WORK = 1_200_000_000
+_MAX_MATRIX_WORK = 2_000_000_000
+_MAX_DECOMPOSITION_WORK = 2_400_000_000
+_MAX_LOOP_ITERATIONS = 32
+_MAX_LOOP_STEPS = 128
+_MAX_LOOP_DEPTH = 2
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
-_RESERVED = {"STORE", "np", "torch", "print", "publish"}
+_RESERVED = {"STORE", "np", "torch", "print", "publish", "range"}
 _BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
            ast.Div: operator.truediv, ast.BitAnd: np.logical_and, ast.BitOr: np.logical_or}
 _COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
@@ -42,7 +45,7 @@ _ARRAY_METHODS = _REDUCTIONS | {"astype", "reshape"}
 _ARRAY_JOINS = {"concatenate", "stack"}
 _SCALAR_CALLS = {"bool", "float", "int", "len", "max", "min", "round"}
 _BUILTIN_DTYPES = {"bool": "bool", "float": "float64", "int": "int64"}
-_ELEMENTWISE = {"abs", "sqrt", "square", "exp", "log", "log1p", "isfinite", "sign"}
+_ELEMENTWISE = {"abs", "sqrt", "square", "exp", "log", "log1p", "isfinite", "sign", "logical_not"}
 _DTYPES = {"float32": np.float32, "float64": np.float64, "int64": np.int64, "bool": np.bool_, "bool_": np.bool_}
 _CONSTRUCTORS = {"array", "asarray", "as_tensor", "tensor", "eye"}
 _MATRIX_PRODUCTS = {"matmul", "mm", "dot"}
@@ -52,10 +55,10 @@ _OPERATIONS = _REDUCTIONS | _ELEMENTWISE | _CONSTRUCTORS | _MATRIX_PRODUCTS | _D
 }
 _NP_OPERATIONS = {
     "arange", "argsort", "argmax", "argmin", "corrcoef", "diag", "nonzero", "ones", "percentile", "shape",
-    "unique", "zeros", "soft_project",
+    "trace", "unique", "zeros", "soft_project", "dual_kv_solve",
 } | _ARRAY_JOINS
 _SYNTAX = {
-    ast.Module, ast.Assign, ast.Expr, ast.Name, ast.Load, ast.Store, ast.Constant,
+    ast.Module, ast.Assign, ast.Expr, ast.For, ast.Name, ast.Load, ast.Store, ast.Constant,
     ast.List, ast.Tuple, ast.UnaryOp, ast.UAdd, ast.USub, ast.Not, ast.Invert,
     ast.BinOp, ast.MatMult, ast.Compare, ast.Attribute, ast.Subscript, ast.Slice, ast.Call, ast.keyword,
 } | _BINOPS.keys() | _COMPARE.keys()
@@ -228,6 +231,7 @@ class _Interpreter:
         self.published = {}
         self.output = b""
         self.torch = None
+        self._loop_steps = 0
 
     def run(self, code):
         try:
@@ -236,24 +240,60 @@ class _Interpreter:
             raise AnalysisRejected("unsupported_syntax") from None
         nodes = list(ast.walk(program))
         _require(len(nodes) <= _MAX_NODES, "node_limit")
+        for_iters = {node.iter for node in nodes if isinstance(node, ast.For)}
         for node in nodes:
             _require(type(node) in _SYNTAX, "unsupported_syntax")
+            if isinstance(node, ast.For):
+                _require(isinstance(node.target, ast.Name) and _alias(node.target.id) and not node.orelse,
+                         "unsupported_syntax")
             if isinstance(node, ast.Call) and _array_method(node.func) is None:
                 name = _named_call(node.func)
+                if name == "range":
+                    _require(node in for_iters, "unsupported_operation")
+                    continue
                 namespace, _, operation = name.partition(".")
                 _require(name in {"print", "publish"} or name in _SCALAR_CALLS
                          or namespace in {"np", "torch"} and operation in _OPERATIONS
                          or namespace == "np" and operation in _NP_OPERATIONS, "unsupported_operation")
-        for statement in program.body:
+        self._exec_statements(program.body, loop_depth=0)
+        return self.output.decode("utf-8", errors="ignore"), self.published
+
+    def _exec_statements(self, statements, *, loop_depth: int):
+        for statement in statements:
             if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                 self._bind(statement.targets[0], self._eval(statement.value))
                 backings = set()
                 _require(sum(_size(value, backings) for value in self.variables.values()) <= _MAX_LOCAL_BYTES)
             elif isinstance(statement, ast.Expr):
                 self._eval(statement.value)
+            elif isinstance(statement, ast.For):
+                _require(loop_depth < _MAX_LOOP_DEPTH and not statement.orelse, "unsupported_syntax")
+                items = self._eval_loop_iter(statement.iter)
+                _require(len(items) <= _MAX_LOOP_ITERATIONS)
+                for item in items:
+                    self._loop_steps += 1
+                    _require(self._loop_steps <= _MAX_LOOP_STEPS)
+                    self._bind(statement.target, _Value(item, True))
+                    self._exec_statements(statement.body, loop_depth=loop_depth + 1)
             else:
                 raise AnalysisRejected("unsupported_syntax")
-        return self.output.decode("utf-8", errors="ignore"), self.published
+
+    def _eval_loop_iter(self, node):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range":
+            _require(1 <= len(node.args) <= 3 and not node.keywords)
+            bounds = []
+            for arg in node.args:
+                val = self._eval(arg)
+                _require(val.summary)
+                num = _scalar_integer(val.data)
+                _require(type(num) is int and abs(num) <= 1024)
+                bounds.append(num)
+            seq = range(*bounds)
+            _require(len(seq) <= _MAX_LOOP_ITERATIONS)
+            return list(seq)
+        val = self._eval(node)
+        _require(val.summary and isinstance(val.data, tuple) and len(val.data) <= _MAX_LOOP_ITERATIONS)
+        return list(val.data)
 
     def _bind(self, target, value):
         if isinstance(target, ast.Name) and _alias(target.id):
@@ -497,10 +537,14 @@ class _Interpreter:
 
     def _operation(self, namespace, operation, values, kwargs, summary):
         if operation == "arange":
-            n = _scalar_integer(values[0].data)
-            _require(len(values) == 1 and not kwargs and type(n) is int)
-            _shape((n,))
-            return _Value(np.arange(n, dtype=np.int64), summary)
+            _require(len(values) in (1, 2) and not kwargs)
+            if len(values) == 1:
+                start, stop = 0, _scalar_integer(values[0].data)
+            else:
+                start, stop = _scalar_integer(values[0].data), _scalar_integer(values[1].data)
+            _require(type(start) is int and type(stop) is int and stop >= start)
+            _shape((stop - start,))
+            return _Value(np.arange(start, stop, dtype=np.int64), summary)
         if operation in _CONSTRUCTORS or operation in {"zeros", "ones"}:
             _require(len(values) == 1 and set(kwargs) <= {"dtype"})
             dtype = kwargs.get("dtype")
@@ -563,6 +607,11 @@ class _Interpreter:
                 side = array.size + abs(offset)
                 _shape((side, side))
             return _Value(_numeric(np.diag(array, k=offset)), summary)
+        if operation == "trace":
+            _require(len(values) == 1 and not kwargs)
+            array = _numeric(values[0].data)
+            _require(array.ndim == 2)
+            return _Value(_numeric(np.trace(array)), summary or min(array.shape) >= 2)
         if operation == "unique":
             _require(len(values) == 1 and set(kwargs) <= {"return_counts"})
             counts = kwargs.get("return_counts", False)
@@ -582,8 +631,13 @@ class _Interpreter:
             return _Value(_numeric(np.percentile(args[0], q)), summary or args[0].size >= 2)
         if operation in _REDUCTIONS:
             names = ("axis", "keepdims") if namespace == "np" else ("dim", "keepdim")
-            _require(len(args) == 1 and set(kwargs) <= set(names))
-            axis, keep = (kwargs.get(option, default) for option, default in zip(names, (None, False), strict=True))
+            _require(len(args) in (1, 2) and set(kwargs) <= set(names)
+                     and (len(args) == 1 or names[0] not in kwargs))
+            if len(args) == 2:
+                axis = _scalar_integer(values[1].data)
+            else:
+                axis = kwargs.get(names[0], None)
+            keep = kwargs.get(names[1], False)
             _require(axis is None or type(axis) is int or isinstance(axis, tuple)
                      and all(type(item) is int for item in axis))
             _require(type(keep) is bool)
@@ -617,6 +671,38 @@ class _Interpreter:
             system = covariance + float(lam) * np.eye(covariance.shape[0])
             projected = self._decomposition("np", "linalg.solve", [system, rhs], {})
             return _Value(_numeric(float(lam) * projected.data))
+        if operation == "dual_kv_solve":
+            _require(len(args) == 5 and not kwargs)
+            covariance, keys, values, lam, ridge_rel = args
+            _require(
+                covariance.ndim == 2 and covariance.shape[0] == covariance.shape[1]
+                and 0 < covariance.shape[0] <= 1024
+                and keys.ndim == 2 and keys.shape[0] == covariance.shape[0] and keys.shape[1] > 0
+                and values.ndim == 2 and values.shape[1] == keys.shape[1] and 0 < values.shape[0] <= 1024
+                and lam.ndim == 0 and float(lam) > 0
+                and ridge_rel.ndim == 0 and float(ridge_rel) > 0
+            )
+            d_in, n_samples = keys.shape
+            lam_f = float(lam)
+            ridge_f = float(ridge_rel)
+            eye_d = np.eye(d_in, dtype=np.float64)
+            system = covariance.astype(np.float64, copy=False) + lam_f * eye_d
+            keys_f = keys.astype(np.float64, copy=False)
+            values_f = values.astype(np.float64, copy=False)
+            pk = lam_f * self._decomposition("np", "linalg.solve", [system, keys_f], {}).data
+            tr_g = float(np.sum(pk * pk))
+            mu = max(1e-8, ridge_f * (tr_g if tr_g > 0.0 else 1.0))
+            if n_samples < d_in:
+                gram = pk.T @ pk + mu * np.eye(n_samples, dtype=np.float64)
+                dual = self._decomposition("np", "linalg.solve", [gram, values_f.T], {}).data
+                right = (lam_f * self._decomposition("np", "linalg.solve", [system, pk @ dual], {}).data).T
+            else:
+                p_mat = lam_f * self._decomposition("np", "linalg.solve", [system, eye_d], {}).data
+                p_mat = 0.5 * (p_mat + p_mat.T)
+                gram = pk @ pk.T + mu * eye_d
+                solved = self._decomposition("np", "linalg.solve", [gram, p_mat], {}).data
+                right = (values_f @ pk.T) @ solved
+            return _Value(_numeric(right))
         if operation in _DECOMPOSITIONS:
             return self._decomposition(namespace, operation, args, kwargs)
         if operation == "corrcoef":

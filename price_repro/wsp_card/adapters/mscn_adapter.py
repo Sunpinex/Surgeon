@@ -170,6 +170,49 @@ class MSCNAdapter(BaseCardAdapter):
             targets[name].weight.copy_(weight)
         self._clean_weights.clear()
 
+    def default_head_layer(self) -> str:
+        return "output"
+
+    def default_diagnostic_layers(self) -> tuple[str, ...]:
+        targets = self.get_surgical_targets()
+        preferred = [name for name in ("hidden_layer", "output") if name in targets]
+        return tuple(preferred) if preferred else tuple(targets.keys())
+
+    def default_surgery_stage_specs(self, *, plan_critical: bool = False) -> tuple[dict, ...]:
+        extra = {"width_weight_power": 0.3, "tail_weight_beta": 1.0} if plan_critical else {}
+        return (
+            {
+                "layer": "hidden_layer",
+                "rank": 8,
+                "lam_rel": 1e-3,
+                "mu_rel": 0.15,
+                "anchor_weight": 5.0,
+                "error_threshold": 0.7,
+                "clean_threshold": 0.3,
+                "residual_clamp": 3.5,
+                "use_soft_nullspace": True,
+                "depth_matched_c0": True,
+                "max_per_sign": 2000,
+                "seed": 42,
+                **extra,
+            },
+            {
+                "layer": "output",
+                "rank": 1,
+                "lam_rel": 1e-3,
+                "mu_rel": 0.10,
+                "anchor_weight": 5.0,
+                "error_threshold": 0.7,
+                "clean_threshold": 0.3,
+                "residual_clamp": 3.5,
+                "use_soft_nullspace": True,
+                "depth_matched_c0": True,
+                "max_per_sign": 2000,
+                "seed": 42,
+                **extra,
+            },
+        )
+
 
 def _decode_cardinalities(raw: np.ndarray) -> np.ndarray:
     with np.errstate(over="ignore"):

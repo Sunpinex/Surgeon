@@ -4,7 +4,14 @@ import numpy as np
 import pytest
 import torch
 
-from wsp_card.core.honest_boundary import CleanPair, diagnose_cluster, diagnose_clusters
+from wsp_card.core.honest_boundary import (
+    CleanPair,
+    diagnose_cluster,
+    diagnose_cluster_v2,
+    diagnose_clusters,
+    diagnose_clusters_v2,
+    evaluate_linear_editability,
+)
 from wsp_card.core.subquery_data import SubQueryRecord
 
 
@@ -266,3 +273,114 @@ def test_directional_coherence_rejects_collapsed_opposite_sign_differences():
 
     with pytest.raises(ValueError, match="support population"):
         diagnose_cluster("unknown", ["not-in-support"], rows, pred)
+
+
+def test_three_tier_eliminates_constant_slot_dilution_false_positives():
+    # 98 constant zero slots + 2 active slots: full-vector mean L1 < 0.03 triggers legacy false positive,
+    # while active-dimension normalized distance separates bad (active=[1, 1]) from low-truth (active=[0, 0]).
+    rows = []
+    preds = {}
+    for i in range(6):
+        vec_bad = np.zeros(100, dtype=np.float64)
+        vec_bad[:2] = [0.9 + 0.01 * i, 0.9]
+        rows.append(SubQueryRecord(f"bad{i}", f"r_b{i}", "0", "shared", "amt", 4, 1, 5.0, vec_bad, None))
+        preds[f"bad{i}"] = 9.0
+
+        vec_low = np.zeros(100, dtype=np.float64)
+        vec_low[:2] = [0.05 + 0.01 * i, 0.05]
+        rows.append(SubQueryRecord(f"low{i}", f"r_l{i}", "0", "shared", "amt", 4, 1, 1.0, vec_low, None))
+        preds[f"low{i}"] = 1.0
+
+        vec_cln = np.zeros(100, dtype=np.float64)
+        vec_cln[:2] = [0.5 + 0.01 * i, 0.2]
+        rows.append(SubQueryRecord(f"cln{i}", f"r_c{i}", "0", "shared", "amt", 4, 1, 5.0, vec_cln, None))
+        preds[f"cln{i}"] = 5.0
+
+    # Legacy mean-L1 falsely rejects all 6 bad rows due to 98 constant slots (distance ~0.018 < 0.03)
+    legacy = diagnose_cluster("diluted", [f"bad{i}" for i in range(6)], rows, preds)
+    assert legacy.decision == "REJECT"
+    assert legacy.reason_code == "INPUT_FEATURE_BLINDSPOT"
+    assert legacy.evidence["collision_index_III"] == 1.0
+
+    # Three-tier active-dimension check reports 0.0 collision and passes when layer + causal checks pass
+    acts = {"output": {r.uid: (np.ones(8) * (2.0 if r.uid.startswith("bad") else 0.0)) for r in rows}}
+    layer_in = {
+        "output": {
+            r.uid: (np.concatenate([np.ones(4), np.zeros(4)]) if r.uid.startswith("bad")
+                    else np.concatenate([np.zeros(4), np.ones(4)]))
+            for r in rows
+        },
+        "final_linear2": {r.uid: np.ones(4) for r in rows},  # completely collapsed 3D bottleneck
+    }
+    v2 = diagnose_cluster_v2(
+        "diluted", [f"bad{i}" for i in range(6)], rows, preds, acts,
+        layer_inputs_by_layer=layer_in,
+        shared_shift_layers=("output",),
+        restore_shared_shift=lambda _l, ps: [5.2] * len(ps),
+    )
+    assert v2.decision == "GO"
+    assert v2.reason_code == "CAUSAL_DIRECTION_CONFIRMED"
+    assert v2.evidence["active_collision_index_III"] == 0.0
+    assert "output" in v2.evidence["editable_layers"]
+    assert "final_linear2" not in v2.evidence["editable_layers"]
+    assert v2.evidence["recommended_layers"] == ["output"]
+
+
+def test_three_tier_rejects_true_blindspot_via_oof_tree_probe():
+    # Features are pure noise independent of truth (both high and low truths in cluster) -> R_1D <= 0.10
+    rng = np.random.default_rng(123)
+    rows = []
+    preds = {}
+    bad_uids = []
+    for i in range(160):
+        feats = rng.uniform(0.0, 1.0, size=6)
+        truth = float(rng.choice([1.0, 9.0]))
+        uid = f"q{i:03d}"
+        rows.append(SubQueryRecord(uid, f"src_{i}", "0", "blind", "col", 4, 1, truth, feats, None))
+        preds[uid] = 5.0  # midpoint prediction: abs error = 4.0 on both classes
+        bad_uids.append(uid)
+
+    res = diagnose_cluster_v2("true_blindspot", bad_uids, rows, preds, run_tree_probe=True)
+    assert res.decision == "REJECT"
+    assert res.reason_code == "INPUT_FEATURE_BLINDSPOT"
+    assert res.evidence["tier1_probe"]["ratio_R1D"] <= 0.10
+
+
+def test_three_tier_rejects_nonlinear_coupling_bottleneck_when_tree_succeeds_but_linear_fails():
+    # Nonlinear XOR-like signal in [0, 1]^4 (300 samples so each quadrant exceeds min_samples_leaf=20):
+    # 5-fold tree probe recovers truth (R_1D >= 0.50), yet candidate linear layer inputs are collapsed.
+    rng = np.random.default_rng(7)
+    rows = []
+    preds = {}
+    bad_uids = []
+    for i in range(320):
+        x0 = rng.uniform(0.0, 1.0)
+        x1 = rng.uniform(0.0, 1.0)
+        xor_high = (x0 > 0.5) ^ (x1 > 0.5)
+        truth = 8.0 if xor_high else 2.0
+        uid = f"x{i:03d}"
+        feats = np.array([x0, x1, abs(x0 - 0.5), abs(x1 - 0.5)], dtype=np.float64)
+        rows.append(SubQueryRecord(uid, f"src_{i}", "0", "xor", "ab", 4, 1, truth, feats, None))
+        if i < 60 and xor_high:
+            preds[uid] = 3.0  # under-est by -5.0
+            bad_uids.append(uid)
+        else:
+            preds[uid] = truth  # clean controls at both truth=8.0 and truth=2.0
+
+    # Candidate linear layer collapses all inputs into the exact same subspace with clean anchors
+    acts = {"collapsed_head": {r.uid: (np.ones(8) * (1.0 if r.uid in bad_uids else 0.0)) for r in rows}}
+    layer_in = {
+        "collapsed_head": {r.uid: np.array([1.0, 0.5, -0.5, 0.25]) + rng.normal(0, 1e-4, size=4) for r in rows}
+    }
+    res = diagnose_cluster_v2(
+        "xor_bottleneck", bad_uids, rows, preds, acts,
+        layer_inputs_by_layer=layer_in,
+        run_tree_probe=True,
+        shared_shift_layers=("collapsed_head",),
+        restore_shared_shift=lambda *_: pytest.fail("tier 2 must reject nonlinear bottleneck before tier 3"),
+    )
+    assert res.decision == "REJECT"
+    assert res.reason_code == "NONLINEAR_COUPLING_BOTTLENECK"
+    assert res.evidence["tier1_probe"]["ratio_R1D"] >= 0.50
+    assert res.evidence["editable_layers"] == []
+

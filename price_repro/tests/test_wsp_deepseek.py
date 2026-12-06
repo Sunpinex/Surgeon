@@ -133,3 +133,20 @@ def test_certificate_failure_reports_stage_and_is_terminal():
     with pytest.raises(DeepSeekError, match="^DeepSeek transport failed$") as error:
         DeepSeekClient("synthetic-deepseek-key", opener=Opener()).complete([], [])
     assert (error.value.code, error.value.phase, error.value.retryable) == ("tls_certificate_error", "open", False)
+
+
+def test_custom_model_override_preserves_default():
+    seen = []
+
+    class Opener:
+        def open(self, request, timeout):
+            seen.append(json.loads(request.data)["model"])
+            return BytesIO(b'{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}')
+
+    client = DeepSeekClient("synthetic-deepseek-key", opener=Opener(), model="deepseek-reasoner")
+    assert client.model == "deepseek-reasoner"
+    assert client.complete([], [])["content"] == "ok"
+    assert seen == ["deepseek-reasoner"]
+    with pytest.raises(ValueError, match="nonempty"):
+        DeepSeekClient("synthetic-deepseek-key", opener=Opener(), model="  ")
+

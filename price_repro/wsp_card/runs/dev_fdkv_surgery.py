@@ -41,6 +41,20 @@ from wsp_card.core.nullspace_ops import (
     kv_delta,
     soft_nullspace,
 )
+from wsp_card.core.pre_fusion_surgery import (
+    DEFAULT_HEAD_LAYER,
+    InsufficientFitError as _InsufficientFit,
+    MAX_PATCH_BYTES as _MAX_PATCH_BYTES,
+    PreFusionStageConfig,
+    _native_tail_callable,
+    capture_layer_state,
+    factorize_lowrank_patch,
+    fit_pre_fusion_sequential,
+    fit_pre_fusion_stage,
+    golden_uncentered_covariance,
+    load_lowrank_patch,
+    save_lowrank_patch,
+)
 from wsp_card.core.subquery_data import make_subquery_record
 from wsp_card.runs.gate1_data import (
     SupportRow,
@@ -56,8 +70,6 @@ from wsp_card.runs.gate3_judge import load_final_judge_data
 
 
 DEFAULT_FFN_LAYER = "filter_encoder.blocks.5.feed_forward.net.2"
-DEFAULT_HEAD_LAYER = "final_linear2"
-_MAX_PATCH_BYTES = 500_000
 _FOLD_SALT = "wsp-dev-5fold-v1\0"
 
 
@@ -114,130 +126,6 @@ def _q_quantiles(cards: np.ndarray, truth: np.ndarray) -> dict[str, float]:
 def join_structure_fold(join_subgraph_sig: str, num_folds: int = 5) -> int:
     digest = sha256((_FOLD_SALT + join_subgraph_sig).encode("utf-8")).hexdigest()
     return int(digest[:16], 16) % num_folds
-
-
-@torch.no_grad()
-def golden_uncentered_covariance(
-    adapter: BaseCardAdapter,
-    golden_examples,
-    golden_occurrences,
-    layer: str,
-    *,
-    token_mode: str = "first",
-    batch_size: int = 128,
-) -> tuple[Tensor, int]:
-    """Compute weighted uncentered Golden input covariance C0 = K0 K0^T / N at layer."""
-    if token_mode not in ("first", "all"):
-        raise ValueError("token_mode must be 'first' or 'all'")
-    scatter = None
-    total = 0
-    for start in range(0, len(golden_examples), batch_size):
-        batch = golden_examples[start:start + batch_size]
-        occ = golden_occurrences[start:start + batch_size]
-        _, captures = adapter.forward_with_hooks(batch, (layer,))
-        cap = captures[layer]
-        inputs, mask = cap["input"], cap["valid_mask"]
-        weights = torch.as_tensor(occ, dtype=torch.float64, device=inputs.device)
-        if inputs.ndim == 3:
-            if token_mode == "first":
-                if not mask[:, 0].all():
-                    raise ValueError("virtual token 0 must be valid for first-token covariance")
-                vals = inputs[:, 0].double() * weights.sqrt().unsqueeze(1)
-                count = int(weights.sum().item())
-            else:
-                expanded = weights[:, None].expand_as(mask)[mask]
-                vals = inputs[mask].double() * expanded.sqrt().unsqueeze(1)
-                count = int(expanded.sum().item())
-        elif inputs.ndim == 2:
-            valid = mask.bool() if mask.ndim == 1 else mask[:, 0].bool()
-            w_valid = weights[valid]
-            vals = inputs[valid].double() * w_valid.sqrt().unsqueeze(1)
-            count = int(w_valid.sum().item())
-        else:
-            raise ValueError("layer input activation must be 2D or 3D")
-        gram = vals.T @ vals
-        scatter = gram if scatter is None else scatter.add_(gram)
-        total += count
-    if scatter is None or total <= 0:
-        raise ValueError("Golden covariance requires at least one valid occurrence")
-    return scatter / total, total
-
-
-@torch.no_grad()
-def capture_layer_state(
-    adapter: BaseCardAdapter,
-    examples,
-    layers: tuple[str, ...],
-    *,
-    head_layer: str = DEFAULT_HEAD_LAYER,
-    batch_size: int = 128,
-) -> dict[str, dict[str, Tensor]]:
-    """Capture token-0 (or 2D) inputs and outputs via BaseCardAdapter.forward_with_hooks."""
-    unique_layers = tuple(dict.fromkeys((*layers, head_layer)))
-    inputs_acc: dict[str, list[Tensor]] = {name: [] for name in unique_layers}
-    outputs_acc: dict[str, list[Tensor]] = {name: [] for name in unique_layers}
-    log_preds: list[np.ndarray] = []
-    for batch in _batches(examples, batch_size):
-        preds, captures = adapter.forward_with_hooks(batch, unique_layers)
-        log_preds.append(preds)
-        for name in unique_layers:
-            cap = captures[name]
-            inp, out = cap["input"], cap["output"]
-            if out.ndim == 3:
-                out = out[:, 0]
-            if inp is not None and inp.ndim == 3:
-                inp = inp[:, 0]
-            if inp is not None:
-                inputs_acc[name].append(inp.detach().to(device="cpu", copy=True, memory_format=torch.contiguous_format))
-            outputs_acc[name].append(out.detach().to(device="cpu", copy=True, memory_format=torch.contiguous_format))
-    result = {
-        name: {
-            "input": torch.cat(inputs_acc[name]) if inputs_acc[name] else None,
-            "output": torch.cat(outputs_acc[name]),
-        }
-        for name in unique_layers
-    }
-    result["_log_pred"] = np.concatenate(log_preds)
-    return result
-
-
-@torch.no_grad()
-def _native_tail_callable(
-    adapter: BaseCardAdapter,
-    examples,
-    layer: str,
-    head_layer: str,
-    batch_size: int,
-):
-    """Adapter-agnostic tail forward callable for finite_difference_residual."""
-    def tail(probes: Tensor, source_indices: Tensor) -> Tensor:
-        scores = []
-        offset = 0
-        index_list = source_indices.tolist()
-        for indices in _batches(index_list, batch_size):
-            replacement = probes[offset:offset + len(indices)]
-
-            def replace_hook(values: Tensor, rep=replacement):
-                if values.ndim == 3:
-                    patched = values.clone()
-                    patched[:, 0] = rep.to(values)
-                    return patched
-                return rep.to(values)
-
-            _, captures = adapter.forward_with_hooks(
-                [examples[i] for i in indices],
-                (head_layer,),
-                {layer: replace_hook},
-            )
-            scores.append(captures[head_layer]["output"][:, 0].detach().double())
-            offset += len(indices)
-        return torch.cat(scores)
-
-    return tail
-
-
-class _InsufficientFit(ValueError):
-    """The registered support eligibility conditions leave too little fitting evidence."""
 
 
 @torch.no_grad()
@@ -473,59 +361,6 @@ def _sequential_heads(adapter, rows, collision_ids, golden_examples, golden_occu
     finally:
         adapter.rollback()
     return results
-
-
-def factorize_lowrank_patch(deltas: dict[str, Tensor], *, max_rank: int = 16) -> tuple[dict, bytes]:
-    """Factorize layer deltas into a compact float32 low-rank payload (< 500 KB)."""
-    layers = {}
-    for layer_name, delta in deltas.items():
-        u, singular, vh = torch.linalg.svd(delta.detach().cpu().double(), full_matrices=False)
-        tol = float(singular[0]) * 1e-6 if len(singular) and float(singular[0]) > 0 else 0.0
-        rank = max(1, min(max_rank, int(torch.count_nonzero(singular > tol).item())))
-        left = (u[:, :rank] * singular[:rank]).float().contiguous()
-        right = vh[:rank, :].float().contiguous()
-        layers[layer_name] = {"left": left, "right": right, "rank": rank}
-    payload = {"schema": 2, "layers": layers}
-    buf = io.BytesIO()
-    torch.save(payload, buf)
-    raw = buf.getvalue()
-    if not 0 < len(raw) < _MAX_PATCH_BYTES:
-        raise ValueError(f"serialized patch bytes ({len(raw)}) exceed static limit {_MAX_PATCH_BYTES}")
-    return payload, raw
-
-
-def save_lowrank_patch(path: Path, deltas: dict[str, Tensor], *, max_rank: int = 16,
-                       immutable: bool = False) -> dict:
-    payload, raw = factorize_lowrank_patch(deltas, max_rank=max_rank)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if immutable:
-        with NamedTemporaryFile(dir=path.parent) as stage:
-            stage.write(raw)
-            stage.flush()
-            os.fsync(stage.fileno())
-            try:
-                os.link(stage.name, path)
-            except FileExistsError:
-                if path.is_symlink() or path.read_bytes() != raw:
-                    raise ValueError("existing candidate differs from the refitted patch")
-    else:
-        path.write_bytes(raw)
-    return {
-        "file": path.name,
-        "bytes": len(raw),
-        "sha256": sha256(raw).hexdigest(),
-        "ranks": {name: spec["rank"] for name, spec in payload["layers"].items()},
-    }
-
-
-def load_lowrank_patch(path: Path) -> dict[str, Tensor]:
-    payload = torch.load(path, map_location="cpu", weights_only=True)
-    if payload.get("schema") != 2 or not isinstance(payload.get("layers"), dict):
-        raise ValueError("unsupported multi-layer low-rank patch schema")
-    return {
-        layer: spec["left"].double() @ spec["right"].double()
-        for layer, spec in payload["layers"].items()
-    }
 
 
 @torch.no_grad()

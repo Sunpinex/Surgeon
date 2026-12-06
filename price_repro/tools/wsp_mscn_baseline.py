@@ -28,6 +28,12 @@ class BaselineConfig:
     epochs: int = 60
     batch_size: int = 48
     seed: int = 20261205
+    weight_decay: float = 0.0
+    dropout: float = 0.0
+    early_stopping_patience: int = 0
+    use_cosine_lr: bool = False
+    grad_clip: float = 0.0
+    smooth_l1_beta: float = 0.0
 
     def __post_init__(self):
         for name in ("hidden", "epochs", "batch_size"):
@@ -38,6 +44,16 @@ class BaselineConfig:
             raise ValueError("learning rate must be finite and positive")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("seed must be an unsigned 32-bit integer")
+        if not (math.isfinite(self.weight_decay) and self.weight_decay >= 0.0):
+            raise ValueError("weight_decay must be finite and nonnegative")
+        if not (math.isfinite(self.dropout) and 0.0 <= self.dropout < 1.0):
+            raise ValueError("dropout must lie in [0, 1)")
+        if type(self.early_stopping_patience) is not int or self.early_stopping_patience < 0:
+            raise ValueError("early_stopping_patience must be a nonnegative integer")
+        if not (math.isfinite(self.grad_clip) and self.grad_clip >= 0.0):
+            raise ValueError("grad_clip must be finite and nonnegative")
+        if not (math.isfinite(self.smooth_l1_beta) and self.smooth_l1_beta >= 0.0):
+            raise ValueError("smooth_l1_beta must be finite and nonnegative")
 
 
 def _hash(value):
@@ -228,12 +244,22 @@ def train_baseline(encoder, train_records, validation_records, protected_records
             # Initialization and permutations use CPU generators; CUDA RNGs stay untouched.
             torch.random.default_generator.manual_seed(config.seed)
             model = MSCN(*encoder.widths, hidden=config.hidden, log_max=log_max,
-                         encoding_id=encoder.encoding_id).to(device=device, dtype=torch.float32)
-            optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
+                         encoding_id=encoder.encoding_id, dropout=config.dropout).to(device=device, dtype=torch.float32)
+            optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
+            scheduler = (
+                torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs, eta_min=config.learning_rate * 0.05)
+                if config.use_cosine_lr else None
+            )
+            use_es = config.early_stopping_patience > 0
+            selection_desc = (
+                f"validation early stopping (patience={config.early_stopping_patience}); best validation log-MAE checkpoint"
+                if use_es
+                else "fixed final epoch; validation labels are never used for optimization or model selection"
+            )
             source_files = {Path(__file__).resolve(), Path(inspect.getfile(MSCN)).resolve(),
                             Path(inspect.getfile(MSCNAdapter)).resolve(), Path(inspect.getfile(type(encoder))).resolve()}
             registration = dict(schema=1, purpose="independent_baseline_training", config=asdict(config),
-                selection="fixed final epoch; validation labels are never used for optimization or model selection",
+                selection=selection_desc,
                 training_target="log1p(cardinality)", q_error="max(estimate,1)/max(truth,1), symmetric maximum",
                 model_config=asdict(model.config), optimizer_defaults=optimizer.defaults,
                 encoding_id=encoder.encoding_id, encoder_state_fingerprint=_hash(state), source_sha256=source_sha256,
@@ -245,24 +271,57 @@ def train_baseline(encoder, train_records, validation_records, protected_records
             _write(output / "registration.json", registration)
             generator = torch.Generator().manual_seed(config.seed)
             target = torch.tensor([math.log1p(row["cardinality"]) for row in train], dtype=torch.float32, device=device)
+            val_target_log = np.array([math.log(max(1.0, row["cardinality"])) for row in validation], dtype=np.float64)
+            best_val_loss = float("inf")
+            best_state = None
+            selected_epoch = config.epochs
+            no_improve = 0
+            epochs_ran = 0
             with (output / "training.jsonl").open("x") as log:
                 with torch.enable_grad():
                     model.train().requires_grad_(True)
                     for epoch in range(config.epochs):
+                        epochs_ran = epoch + 1
+                        model.train()
                         total, count = 0., 0
                         for indices in torch.randperm(len(train), generator=generator).split(config.batch_size):
                             chosen = indices.tolist()
                             optimizer.zero_grad(set_to_none=True)
                             predicted = model(*_batch([train_examples[i] for i in chosen], model.widths, device))[0]
-                            loss = torch.nn.functional.l1_loss(predicted, target[indices.to(device)])
+                            y_batch = target[indices.to(device)]
+                            if config.smooth_l1_beta > 0.0:
+                                loss = torch.nn.functional.smooth_l1_loss(predicted, y_batch, beta=config.smooth_l1_beta)
+                            else:
+                                loss = torch.nn.functional.l1_loss(predicted, y_batch)
                             if not torch.isfinite(loss):
                                 raise ValueError("MSCN training loss is nonfinite")
                             loss.backward()
+                            if config.grad_clip > 0.0:
+                                torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
                             optimizer.step()
                             total += float(loss.detach()) * len(chosen)
                             count += len(chosen)
-                        log.write(json.dumps({"epoch": epoch + 1, "train_mean_absolute_log1p_error": total / count}) + "\n")
+                        if scheduler is not None:
+                            scheduler.step()
+                        entry = {"epoch": epoch + 1, "train_mean_absolute_log1p_error": total / count}
+                        if use_es:
+                            val_pred = _predict(model, validation_examples, config.batch_size)
+                            val_log_pred = np.log(np.maximum(1.0, val_pred))
+                            val_mae = float(np.mean(np.abs(val_log_pred - val_target_log)))
+                            entry["val_mean_absolute_log_error"] = val_mae
+                            if val_mae + 1e-6 < best_val_loss:
+                                best_val_loss = val_mae
+                                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                                selected_epoch = epoch + 1
+                                no_improve = 0
+                            else:
+                                no_improve += 1
+                        log.write(json.dumps(entry) + "\n")
                         log.flush()
+                        if use_es and no_improve >= config.early_stopping_patience:
+                            break
+            if use_es and best_state is not None:
+                model.load_state_dict({k: v.to(device) for k, v in best_state.items()}, strict=True)
             optimizer.zero_grad(set_to_none=True)
             model.eval().requires_grad_(False)
             frozen_digest = _weight_digest(model)
@@ -296,14 +355,17 @@ def train_baseline(encoder, train_records, validation_records, protected_records
                 checkpoint_sha256=digest(checkpoint), encoding_id=encoder.encoding_id, source_sha256=source_sha256,
                 train=role_summary["baseline_train"], validation=role_summary["baseline_validation"],
                 train_q_error=_metrics(train, train_prediction), validation_q_error=_metrics(validation, validation_prediction),
-                training_epochs=config.epochs, selected_epoch=config.epochs, selection="fixed_final_epoch",
+                training_epochs=epochs_ran, selected_epoch=selected_epoch,
+                selection="validation_early_stopping" if use_es else "fixed_final_epoch",
                 log_max=log_max, training_cardinality_upper_bound=max(row["cardinality"] for row in train),
                 validation_above_training_bound=sum(row["cardinality"] > max(item["cardinality"] for item in train)
                                                     for row in validation),
                 frozen_weight_sha256=frozen_digest, requires_grad_enabled=any(p.requires_grad for p in model.parameters()),
                 native_adapter_max_abs_diff=native_delta, checkpoint_reload_max_abs_diff=reload_delta,
                 rollback_exact=exact_rollback, protected_labels_consumed=False,
-                validation_labels_used_for_optimization=False, performance_scope="baseline prediction; surgery and PG plan audit remain separate")
+                validation_labels_used_for_optimization=False,
+                validation_labels_used_for_early_stopping=use_es,
+                performance_scope="baseline prediction; surgery and PG plan audit remain separate")
             _write(output / "report.json", report)
             _write(output / "integrity.json", {path.name: digest(path) for path in sorted(output.iterdir()) if path.is_file()})
             return report

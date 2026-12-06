@@ -66,6 +66,31 @@ def test_fixed_virtual_bottlenecks_and_surgical_token_masks(price_case):
     assert captures["final_linear2"]["output"].shape == (2, 1)
 
 
+def test_pre_fusion_high_dim_surgical_targets_capture_edit_and_rollback(price_case):
+    model, rows = price_case
+    adapter = PRICEAdapter(model, include_pre_fusion_targets=True)
+    ff = "filter_encoder.blocks.0.feed_forward.net.2"
+    expected = [ff, "filter_encoder.output", "linear", "output", "final_linear2"]
+    assert list(adapter.get_surgical_targets()) == expected
+    baseline = adapter.predict_cardinalities(rows)
+    _, captures = adapter.forward_with_hooks(rows, ["filter_encoder.output", "linear", "output"])
+    assert captures["filter_encoder.output"]["output"].shape[-1] == 32
+    assert captures["filter_encoder.output"]["input"].shape[-1] == 128
+    assert captures["linear"]["output"].shape == (2, 32)
+    assert captures["linear"]["input"].shape == (2, 48)
+    assert captures["output"]["output"].shape == (2, 1)
+    assert captures["output"]["input"].shape == (2, 32)
+    initial = {name: layer.weight.detach().clone() for name, layer in adapter.get_surgical_targets().items()}
+    for name in ("filter_encoder.output", "linear", "output"):
+        layer = adapter.get_surgical_targets()[name]
+        adapter.apply_delta(name, torch.full_like(layer.weight, 0.05, dtype=torch.float64))
+    assert not np.array_equal(adapter.predict_cardinalities(rows), baseline)
+    adapter.rollback()
+    for name, layer in adapter.get_surgical_targets().items():
+        torch.testing.assert_close(layer.weight, initial[name])
+    np.testing.assert_array_equal(adapter.predict_cardinalities(rows), baseline)
+
+
 def test_hooks_are_forward_only_and_removed_after_invalid_replacement(price_case):
     model, rows = price_case
     adapter = PRICEAdapter(model)

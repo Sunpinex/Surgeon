@@ -98,15 +98,20 @@ def aligned_price_features(query: Query, example: Example, *, bins: int = 40,
 class PRICEAdapter(BaseCardAdapter):
     """Use the frozen native model architecture with local intervention hooks."""
 
-    def __init__(self, model: PRICE, *, device=None):
+    def __init__(self, model: PRICE, *, device=None, include_pre_fusion_targets: bool = False):
         self.model = model if device is None else model.to(device)
         self.model.eval().requires_grad_(False)
         self._clean_weights: dict[str, Tensor] = {}
+        self._include_pre_fusion_targets = bool(include_pre_fusion_targets)
 
     @classmethod
-    def from_checkpoint(cls, path: str | Path, *, device="cpu"):
+    def from_checkpoint(cls, path: str | Path, *, device="cpu", include_pre_fusion_targets: bool = False):
         """Load weights without changing the checkpoint file."""
-        return cls(load_checkpoint(path, device=device))
+        return cls(
+            load_checkpoint(path, device=device),
+            device=device,
+            include_pre_fusion_targets=include_pre_fusion_targets,
+        )
 
     @property
     def device(self):
@@ -118,6 +123,10 @@ class PRICEAdapter(BaseCardAdapter):
             f"filter_encoder.blocks.{index}.feed_forward.net.2": blocks[index].feed_forward.net[2]
             for index in range(max(0, len(blocks) - 2), len(blocks))
         }
+        if self._include_pre_fusion_targets:
+            targets["filter_encoder.output"] = self.model.filter_encoder.output
+            targets["linear"] = self.model.linear
+            targets["output"] = self.model.output
         targets["final_linear2"] = self.model.final_linear2
         return targets
 
@@ -225,6 +234,99 @@ class PRICEAdapter(BaseCardAdapter):
         for layer_name, weight in self._clean_weights.items():
             targets[layer_name].weight.copy_(weight)
         self._clean_weights.clear()
+
+    def default_head_layer(self) -> str:
+        return "final_linear2"
+
+    def default_diagnostic_layers(self) -> tuple[str, ...]:
+        targets = self.get_surgical_targets()
+        preferred = [name for name in ("filter_encoder.output", "linear", "output") if name in targets]
+        rest = [name for name in targets if name != "final_linear2" and name not in preferred]
+        chosen = preferred + rest
+        return tuple(chosen) if chosen else tuple(targets.keys())
+
+    def native_readout_target(self, truth_cards: np.ndarray, head_layer: str) -> np.ndarray | None:
+        if head_layer == "final_linear2":
+            return 1.0 + np.log1p(np.asarray(truth_cards, dtype=np.float64))
+        return None
+
+    def default_surgery_stage_specs(self, *, plan_critical: bool = False) -> tuple[dict, ...]:
+        targets = self.get_surgical_targets()
+        missing = [name for name in ("linear", "output") if name not in targets]
+        if missing:
+            raise ValueError(
+                "PRICEAdapter must be initialized with include_pre_fusion_targets=True "
+                f"for default pre-fusion surgery (missing {missing})"
+            )
+        if plan_critical:
+            return (
+                {
+                    "layer": "linear",
+                    "rank": 16,
+                    "lam_rel": 1e-4,
+                    "mu_rel": 0.12,
+                    "anchor_weight": 5.0,
+                    "error_threshold": 1.5,
+                    "clean_threshold": 0.3,
+                    "residual_clamp": 6.0,
+                    "use_soft_nullspace": True,
+                    "depth_matched_c0": True,
+                    "max_per_sign": 2000,
+                    "seed": 42,
+                    "width_weight_power": 1.0,
+                    "tail_weight_beta": 1.0,
+                    "tail_weight_power": 1.0,
+                    "tail_weight_tau": 1.5,
+                },
+                {
+                    "layer": "output",
+                    "rank": 1,
+                    "lam_rel": 1e-4,
+                    "mu_rel": 0.08,
+                    "anchor_weight": 5.0,
+                    "error_threshold": 1.5,
+                    "clean_threshold": 0.3,
+                    "residual_clamp": 6.0,
+                    "use_soft_nullspace": True,
+                    "depth_matched_c0": True,
+                    "max_per_sign": 2000,
+                    "seed": 42,
+                    "width_weight_power": 1.0,
+                    "tail_weight_beta": 1.0,
+                    "tail_weight_power": 1.0,
+                    "tail_weight_tau": 1.5,
+                },
+            )
+        return (
+            {
+                "layer": "linear",
+                "rank": 16,
+                "lam_rel": 1e-4,
+                "mu_rel": 0.15,
+                "anchor_weight": 5.0,
+                "error_threshold": 1.5,
+                "clean_threshold": 0.3,
+                "residual_clamp": 3.5,
+                "use_soft_nullspace": True,
+                "depth_matched_c0": True,
+                "max_per_sign": 2000,
+                "seed": 42,
+            },
+            {
+                "layer": "output",
+                "rank": 1,
+                "lam_rel": 1e-4,
+                "mu_rel": 0.10,
+                "anchor_weight": 5.0,
+                "error_threshold": 1.5,
+                "clean_threshold": 0.3,
+                "residual_clamp": 3.5,
+                "use_soft_nullspace": True,
+                "depth_matched_c0": True,
+                "max_per_sign": 2000,
+                "seed": 42,
+            },
+        )
 
 
 def _replacement(observed: Tensor, proposed: Tensor) -> Tensor:

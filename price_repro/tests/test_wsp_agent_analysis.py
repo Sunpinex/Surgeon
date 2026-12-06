@@ -386,3 +386,45 @@ def test_scalar_integer_arithmetic_dimensions_work_for_eye_arange_zeros_reshape(
     out, _ = analysis.run_script(code, {"a": np.ones(3), "b": np.ones(2)})
     assert out.strip() == "(5, 5) (5,) (1, 5) (1, 5)"
 
+
+def test_dual_kv_solve_matches_primal_and_dual_closed_forms():
+    rng = np.random.default_rng(7)
+    d_in, d_out = 8, 2
+    # Test both dual branch (n < d_in) and primal branch (n >= d_in)
+    for n in (4, 16):
+        cov_raw = rng.normal(size=(d_in, 20))
+        cov = (cov_raw @ cov_raw.T) / 20.0
+        keys = rng.normal(size=(d_in, n))
+        values = rng.normal(size=(d_out, n))
+        lam = 0.05
+        ridge_rel = 0.25
+        code = "R = np.dual_kv_solve(cov, keys, vals, 0.05, 0.25)\npublish('R', R)"
+        _, out = analysis.run_script(code, {"cov": cov, "keys": keys, "vals": values})
+        p = lam * np.linalg.solve(cov + lam * np.eye(d_in), np.eye(d_in))
+        pk = p @ keys
+        mu = ridge_rel * float(np.sum(pk * pk))
+        expected = (values @ pk.T) @ np.linalg.solve(pk @ pk.T + mu * np.eye(d_in), p)
+        np.testing.assert_allclose(out["R"], expected, atol=1e-10, rtol=1e-10)
+
+
+def test_bounded_for_loop_supports_up_to_16_iterations_and_rejects_excess():
+    code = """
+acc = 0.0
+for k in range(4):
+    acc = acc + float(np.mean(x[:, k]))
+print(round(acc, 4))
+"""
+    x = np.arange(16., dtype=np.float64).reshape(4, 4)
+    out, _ = analysis.run_script(code, {"x": x})
+    assert out.strip() == "30.0"
+
+    # Loop over 33 iterations exceeds _MAX_LOOP_ITERATIONS=32 and must be rejected
+    with pytest.raises(analysis.AnalysisRejected):
+        analysis.run_script("s = 0\nfor i in range(33):\n    s = s + i\nprint(s)", {})
+
+    # Print disclosure guard remains active inside loops
+    with pytest.raises(analysis.AnalysisRejected) as exc_info:
+        analysis.run_script("for i in range(2):\n    print(x[i, 0])", {"x": x})
+    assert exc_info.value.code == "print_disclosure"
+
+

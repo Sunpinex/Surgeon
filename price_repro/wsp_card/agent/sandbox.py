@@ -15,6 +15,14 @@ import numpy as np
 import torch
 
 from ..adapters.base import BaseCardAdapter
+from ..core.pre_fusion_surgery import (
+    PreFusionStageConfig,
+    RouteAndUnfoldConfig,
+    factorize_lowrank_patch,
+    fit_pre_fusion_sequential,
+    fit_route_and_unfold,
+    summarize_subgraph_pathology,
+)
 from . import analysis
 
 
@@ -183,16 +191,33 @@ class FactorLineage:
                 for child, item in zip(target.elts, values):
                     bind(child, item)
 
-        for statement in ast.parse(code).body:
-            expression = statement.value
-            for node in ast.walk(expression):
-                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "publish"
-                        and len(node.args) == 2 and (name := literal(node.args[0])) in outputs):
-                    handle = outputs[name]
-                    self.sources[handle] = sources(node.args[1])
-                    self.published.add(handle)
-            if isinstance(statement, ast.Assign):
-                bind(statement.targets[0], expression)
+        def walk_body(statements):
+            for statement in statements:
+                if isinstance(statement, ast.For):
+                    if isinstance(statement.target, ast.Name):
+                        variables[statement.target.id] = sources(statement.iter)
+                    walk_body(statement.body)
+                    continue
+                expression = getattr(statement, "value", None)
+                if expression is None:
+                    continue
+                for node in ast.walk(expression):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "publish"
+                            and len(node.args) == 2 and (name := literal(node.args[0])) in outputs):
+                        handle = outputs[name]
+                        self.sources[handle] = sources(node.args[1])
+                        self.published.add(handle)
+                if isinstance(statement, ast.Assign):
+                    bind(statement.targets[0], expression)
+
+        walk_body(ast.parse(code).body)
+
+    def register_solver_factors(self, layer: str, left_handle: str, right_handle: str) -> None:
+        tags = frozenset(["support", "golden", "full_golden_gram:" + layer, "solver"])
+        self.sources[left_handle] = tags
+        self.sources[right_handle] = tags
+        self.published.add(left_handle)
+        self.published.add(right_handle)
 
     def factors(self, specs):
         factors = []
@@ -220,12 +245,32 @@ def guarded_score(score):
             and score["root_p_p99"] <= score["baseline_root_p_p99"])
 
 
-_SCORE_FIELDS = ("subquery_q_p99", "root_q_p99", "root_p_p99", "baseline_subquery_q_p99",
-                 "baseline_root_q_p99", "baseline_root_p_p99", "golden_regressions",
-                 "golden_count", "golden_q_p50_ratio")
+_SCORE_FIELDS = (
+    "subquery_q_p99", "root_q_p99", "root_p_p99",
+    "root_p_p95", "root_p_p90",
+    "baseline_subquery_q_p99", "baseline_root_q_p99", "baseline_root_p_p99",
+    "golden_regressions", "golden_tpcds_regressions", "golden_imdb_regressions",
+    "golden_count", "golden_q_p50_ratio",
+    "subquery_q_p50", "baseline_subquery_q_p50",
+    "root_plan_improvements", "root_plan_regressions", "root_net_plan_gain",
+    "root_total_cost_change_pct",
+)
 
 
 def dominates(score, incumbent):
+    if "root_total_cost_change_pct" in score and "root_total_cost_change_pct" in incumbent:
+        p99_ok = score["root_p_p99"] <= incumbent["root_p_p99"] + 1e-6
+        cost_ok = score["root_total_cost_change_pct"] <= incumbent["root_total_cost_change_pct"] + 0.05
+        p95_a = score.get("root_p_p95", score["root_p_p99"])
+        p95_b = incumbent.get("root_p_p95", incumbent["root_p_p99"])
+        p95_ok = p95_a <= p95_b + 1e-6
+        plan_better = (
+            score["root_p_p99"] < incumbent["root_p_p99"] - 1e-4
+            or p95_a < p95_b - 1e-4
+            or score["root_total_cost_change_pct"] < incumbent["root_total_cost_change_pct"] - 0.10
+        )
+        if p99_ok and p95_ok and cost_ok and plan_better:
+            return True
     keys = ("subquery_q_p99", "root_p_p99")
     return (all(score[k] <= incumbent[k] for k in keys)
             and any(score[k] < incumbent[k] for k in keys))
@@ -294,11 +339,16 @@ class SurgerySandbox:
     def __init__(self, adapter: BaseCardAdapter, *, support, golden, judge: TrustedJudge,
                  max_units=30, store_limit_bytes=128 * 1024**2, allowed_layers=(),
                  support_truth=None, golden_occurrences=None, support_metadata=None,
-                 support_structures=None, write_authorized=True, max_judge_attempts=1):
+                 support_structures=None, write_authorized=True, max_judge_attempts=1,
+                 fast_screen_fn=None, fast_screen_cost: int = 2, support_rows=None):
         if type(max_units) is not int or not 0 <= max_units <= _MAX_UNITS:
             raise ValueError("forward budget must be an integer from 0 to 45")
         if type(max_judge_attempts) is not int or max_judge_attempts not in (1, 2):
             raise ValueError("max_judge_attempts must be 1 or 2")
+        if fast_screen_fn is not None and not callable(fast_screen_fn):
+            raise ValueError("fast_screen_fn must be callable when provided")
+        if type(fast_screen_cost) is not int or fast_screen_cost not in (1, 2):
+            raise ValueError("fast_screen_cost must be 1 or 2 budget units")
         if type(store_limit_bytes) is not int or store_limit_bytes <= 0:
             raise ValueError("local storage limit must be a positive integer")
         if type(write_authorized) is not bool:
@@ -338,6 +388,17 @@ class SurgerySandbox:
         self._clean = self._weights() if max_judge_attempts == 2 else []
         self._preview_cost = _units(preview_rows)
         self._judge_cost = _units(judge_rows)
+        self._fast_screen_fn = fast_screen_fn
+        self._fast_screen_cost = fast_screen_cost
+        self._support_rows = tuple(support_rows) if support_rows is not None else None
+        self._pathology_cache = None
+        self._colliding_sigs: set[str] = set()
+        self._sig_by_structure_id: dict[int, str] = {}
+        if self._support_rows is not None and "structure" in self._support_metadata:
+            st_arr = self._support_metadata["structure"]
+            if len(st_arr) == len(self._support_rows):
+                for sid_val, srow in zip(st_arr, self._support_rows, strict=True):
+                    self._sig_by_structure_id[int(sid_val)] = str(srow.record.join_subgraph_sig)
         self._limit = max_units
         self._used = 0
         self._store = {}
@@ -368,11 +429,17 @@ class SurgerySandbox:
     def describe(self):
         """Return only the inventory needed to issue safe tool arguments."""
         with self._lock:
+            forward_cost = {"preview_hook": self._preview_cost,
+                            "apply_patch_and_judge": self._judge_cost}
+            if self._fast_screen_fn is not None:
+                forward_cost["fast_screen_patch"] = self._fast_screen_cost
+            if self._support_rows is not None:
+                forward_cost["inspect_subgraph_pathology"] = 1
+                forward_cost["solve_weighted_prefusion_stage"] = 2
             inventory = {"rows": {split: len(rows) for split, rows in self._datasets.items()},
                          "targets": list(self._targets), "bottlenecks": list(self._bottlenecks),
                          "allowed_layers": sorted(self._allowed_layers),
-                         "forward_cost": {"preview_hook": self._preview_cost,
-                                          "apply_patch_and_judge": self._judge_cost},
+                         "forward_cost": forward_cost,
                          "budget": self.budget}
             if self._support_metadata:
                 inventory["support_metadata"] = sorted(self._support_metadata)
@@ -882,6 +949,376 @@ class SurgerySandbox:
         if not 0 < len(payload) < _MAX_PATCH_BYTES:
             raise ValueError("the serialized patch exceeds the size limit")
         return deltas, payload
+
+    @torch.no_grad()
+    def fast_screen_patch(self, *, layer=None, left=None, right=None, patches=None):
+        """Low-cost (1-2 units) aggregate cluster & Golden fast screen with unconditional rollback."""
+        with self._lock:
+            unavailable = self._unavailable()
+            if unavailable:
+                return unavailable
+            if self._fast_screen_fn is None:
+                return self._reply("rejected", code="fast_screen_unavailable")
+            try:
+                specs = self._patch_specs(layer, left, right, patches)
+            except ValueError:
+                return self._reply("error", code="invalid_request")
+            if not self._write_authorized or any(name not in self._allowed_layers for name, _, _ in specs):
+                return self._reply("rejected", code="diagnostic_permission_required")
+            try:
+                deltas, payload = self._build_patches(specs)
+            except (KeyError, ValueError):
+                return self._reply("error", code="invalid_patch")
+            except Exception:
+                return self._reply("error", code="patch_failed")
+            if not self._charge(self._fast_screen_cost):
+                return self._reply("error", code="budget_exhausted")
+            snapshot = []
+            try:
+                snapshot = self._weights()
+                for layer_name, delta in deltas:
+                    self._adapter.apply_delta(layer_name, delta)
+                report = self._fast_screen_fn(self._adapter, len(payload))
+                if type(report) is not dict:
+                    raise ValueError("fast screen must return an aggregate dict")
+                result = self._reply("ok", patch_bytes=len(payload), summary=_aggregate(report))
+            except Exception:
+                result = self._reply("error", code="fast_screen_failed")
+            finally:
+                if snapshot:
+                    self._restore(snapshot)
+            if self._closed or (snapshot and not _weights_unchanged(snapshot)):
+                self._closed = True
+                return self._reply("error", code="rollback_failed")
+            return result
+
+    @torch.no_grad()
+    def inspect_subgraph_pathology(self, *, min_width: int = 2, error_threshold: float = 1.2, top_k: int = 8):
+        """Pure-forward white-box support pathology by (width, subgraph) plus head-folding ceiling probe."""
+        with self._lock:
+            unavailable = self._unavailable()
+            if unavailable:
+                return unavailable
+            if self._support_rows is None:
+                return self._reply("rejected", code="pathology_probe_unavailable")
+            if (type(min_width) is not int or min_width < 1
+                    or isinstance(error_threshold, (bool, np.bool_))
+                    or not isinstance(error_threshold, Real) or error_threshold <= 0
+                    or type(top_k) is not int or not 1 <= top_k <= 12):
+                return self._reply("error", code="invalid_request")
+            if not self._charge(1):
+                return self._reply("error", code="budget_exhausted")
+
+            cand_layers = tuple(
+                name for name in self._adapter.default_diagnostic_layers()
+                if name in self._targets
+            ) or tuple(self._targets.keys())
+            summary = summarize_subgraph_pathology(
+                self._adapter,
+                self._support_rows,
+                candidate_layers=cand_layers,
+                error_threshold=float(error_threshold),
+                min_width=min_width,
+            )
+            self._pathology_cache = summary
+            self._colliding_sigs = {
+                item["join_subgraph_sig"]
+                for item in summary
+                if item["high_error_count"] > 0 and item["active_collision_iii"] > 0.25
+            }
+
+            sig_to_id = {}
+            if "structure" in self._support_metadata and len(self._support_metadata["structure"]) == len(self._support_rows):
+                for sid_val, srow in zip(self._support_metadata["structure"], self._support_rows, strict=True):
+                    key = (str(srow.record.join_subgraph_sig), str(srow.record.filter_cols_sig))
+                    sig_to_id[key] = int(sid_val)
+
+            high_groups = [item for item in summary if item["high_error_count"] > 0]
+            editable_groups = []
+            compact_groups = []
+            for item in summary[:top_k]:
+                key = (item["join_subgraph_sig"], item["filter_cols_sig"])
+                sid = sig_to_id.get(key)
+                best_layer = None
+                best_rec = 0.0
+                best_snr = 0.0
+                for lname, stats in item["linear_editability"].items():
+                    if float(stats["oof_linear_recovery"]) > best_rec:
+                        best_rec = float(stats["oof_linear_recovery"])
+                        best_snr = float(stats["projection_snr"])
+                        best_layer = lname
+                if item["high_error_count"] > 0 and item["active_collision_iii"] <= 0.25 and best_rec >= 0.15:
+                    editable_groups.append(item)
+                entry = {
+                    "structure_id": sid,
+                    "width": item["width"],
+                    "n": item["n"],
+                    "high_n": item["high_error_count"],
+                    "sign": item["sign_dominant"],
+                    "mean_err": round(item["mean_log_err"], 2),
+                    "q95": round(item["q_p95"], 1),
+                    "q99": round(item["q_p99"], 1),
+                    "iii": round(item["active_collision_iii"], 3),
+                    "best_layer": best_layer,
+                    "oof_rec": round(best_rec, 3),
+                    "snr": round(best_snr, 2),
+                }
+                if sid is not None and sid in self._support_structures:
+                    entry["tables"] = list(self._support_structures[sid]["tables"])
+                compact_groups.append(entry)
+
+            # White-box head folding ceiling probe on the worst high-error group when a 1-D pre-head
+            # bottleneck layer precedes the adapter's final readout head (e.g. PRICE output -> final_linear2).
+            head_probe = None
+            head_layer = self._adapter.default_head_layer()
+            scalar_pre_heads = [
+                name for name, mod in self._targets.items()
+                if name != head_layer and int(mod.out_features) == 1
+            ]
+            if scalar_pre_heads and head_layer in self._targets and editable_groups:
+                probe_layer = scalar_pre_heads[-1]
+                worst = editable_groups[0]
+                worst_rows = [
+                    r for r in self._support_rows
+                    if str(r.record.join_subgraph_sig) == worst["join_subgraph_sig"]
+                    and str(r.record.filter_cols_sig) == worst["filter_cols_sig"]
+                ][:48]
+                if worst_rows:
+                    w_exs = [r.example for r in worst_rows]
+                    w_truth = np.log(np.maximum(1.0, np.array([float(r.truth) for r in worst_rows], dtype=np.float64)))
+                    base_lp, _ = self._adapter.forward_with_hooks(w_exs, ())
+                    needed_gap = float(np.mean(w_truth - base_lp))
+                    sign_dir = 1.0 if needed_gap >= 0 else -1.0
+                    best_achievable = 0.0
+                    for shift in (-15.0, -10.0, -7.0, -5.0, -3.0, +3.0, +5.0, +10.0):
+                        shifted_lp, _ = self._adapter.forward_with_hooks(
+                            w_exs, (), {probe_layer: lambda v, s=shift: v + s}
+                        )
+                        progress = float(np.mean(shifted_lp - base_lp)) * sign_dir
+                        if progress > best_achievable:
+                            best_achievable = progress
+                    ceiling_detected = abs(needed_gap) > 1.5 and best_achievable < abs(needed_gap) * 0.55
+                    head_probe = {
+                        "probe_layer": probe_layer,
+                        "worst_width": int(worst["width"]),
+                        "needed_log_delta": round(needed_gap, 2),
+                        "max_reachable_via_output_only": round(best_achievable * sign_dir, 2),
+                        "folding_ceiling_detected": bool(ceiling_detected),
+                    }
+
+            if not high_groups:
+                verdict, reason = "REJECT", "NO_HIGH_ERROR_CLUSTERS"
+            elif not editable_groups and all(item["active_collision_iii"] > 0.25 for item in high_groups):
+                verdict, reason = "REJECT", "INPUT_FEATURE_BLINDSPOT"
+            elif not editable_groups or not self._write_authorized:
+                verdict, reason = "REJECT", "NONLINEAR_COUPLING_BOTTLENECK"
+            else:
+                verdict, reason = "GO", "CAUSAL_DIRECTION_CONFIRMED"
+
+            return self._reply(
+                "ok",
+                diagnostic_verdict=verdict,
+                reason_code=reason,
+                groups=compact_groups,
+                head_folding_probe=head_probe,
+                colliding_group_count=len(self._colliding_sigs),
+            )
+
+    @torch.no_grad()
+    def solve_weighted_prefusion_stage(
+        self,
+        *,
+        mode: str = "route_and_unfold",
+        layers: Sequence[str] | None = None,
+        structure_ids: Sequence[int] | None = None,
+        min_width: int | None = None,
+        max_width: int | None = None,
+        sign_filter: str | None = None,
+        width_weight_power: float = 0.5,
+        tail_weight_beta: float = 0.5,
+        alpha_route: float = -3.5,
+        lam_rel: float = 8e-6,
+        mu_rel: float = 0.18,
+        lam_unfold: float = 1e-6,
+        mu_unfold: float = 0.05,
+        unfold_golden_rms_cap: float | None = None,
+        enable_polish: bool = False,
+        polish_mu_rel: float = 0.20,
+        rank: int = 16,
+        golden_extra_weights: float = 3.0,
+    ):
+        """High-level closed-form float64 zero-backprop solver returning compact low-rank factor handles."""
+        with self._lock:
+            unavailable = self._unavailable()
+            if unavailable:
+                return unavailable
+            if self._support_rows is None:
+                return self._reply("rejected", code="solver_unavailable")
+            if not self._write_authorized:
+                return self._reply("rejected", code="diagnostic_permission_required")
+            if mode not in ("route_and_unfold", "pre_fusion_cascade"):
+                return self._reply("error", code="invalid_request")
+            golden_occ = self._row_metadata["golden"][1]
+            if golden_occ is None:
+                return self._reply("error", code="missing_golden_occurrences")
+
+            try:
+                default_specs = self._adapter.default_surgery_stage_specs(plan_critical=True)
+            except Exception:
+                default_specs = ()
+            spec_by_layer = {str(s["layer"]): s for s in default_specs if "layer" in s}
+
+            if layers is None:
+                default_layers = tuple(str(s["layer"]) for s in default_specs if str(s["layer"]) in self._allowed_layers)
+                if not default_layers:
+                    default_layers = tuple(self._allowed_layers)
+                if mode == "route_and_unfold":
+                    head_layer = self._adapter.default_head_layer()
+                    if len(default_layers) == 2 and head_layer not in default_layers and head_layer in self._allowed_layers:
+                        target_layers = (*default_layers, head_layer)
+                    elif len(default_layers) >= 3:
+                        target_layers = default_layers[-3:]
+                    else:
+                        target_layers = default_layers
+                else:
+                    target_layers = default_layers
+            else:
+                target_layers = tuple(layers)
+            if not target_layers or any(name not in self._allowed_layers for name in target_layers):
+                return self._reply("rejected", code="diagnostic_permission_required")
+
+            # Filter out colliding blindspot rows automatically; apply LLM-chosen structure_ids if provided
+            eligible_rows = [
+                r for r in self._support_rows
+                if str(r.record.join_subgraph_sig) not in self._colliding_sigs
+            ]
+            subgraph_filter = None
+            if structure_ids is not None:
+                chosen_sigs = tuple(sorted({
+                    self._sig_by_structure_id[int(sid)]
+                    for sid in structure_ids
+                    if int(sid) in self._sig_by_structure_id
+                }))
+                if not chosen_sigs:
+                    return self._reply("error", code="invalid_structure_ids")
+                subgraph_filter = chosen_sigs
+
+            if not self._charge(2):
+                return self._reply("error", code="budget_exhausted")
+
+            snapshot = []
+            try:
+                snapshot = self._weights()
+                if mode == "route_and_unfold":
+                    if len(target_layers) != 3:
+                        raise ValueError("route_and_unfold requires exactly 3 layers: [upstream, routing, unfold]")
+                    cfg = RouteAndUnfoldConfig(
+                        upstream_layer=target_layers[0],
+                        routing_layer=target_layers[1],
+                        unfold_layer=target_layers[2],
+                        upstream_rank=int(rank),
+                        alpha_route=float(alpha_route),
+                        lam_pre=float(lam_rel),
+                        mu_pre=float(mu_rel),
+                        lam_unfold=float(lam_unfold),
+                        mu_unfold=float(mu_unfold),
+                        width_weight_power=float(width_weight_power),
+                        tail_weight_beta=float(tail_weight_beta),
+                        min_width=min_width,
+                        max_width=max_width,
+                        sign_filter=sign_filter,
+                        subgraph_filter=subgraph_filter,
+                        unfold_golden_rms_cap=None if unfold_golden_rms_cap is None else float(unfold_golden_rms_cap),
+                        enable_polish=bool(enable_polish),
+                        polish_mu_rel=float(polish_mu_rel),
+                    )
+                    deltas, meta = fit_route_and_unfold(
+                        self._adapter,
+                        eligible_rows,
+                        self._datasets["golden"],
+                        golden_occ,
+                        cfg,
+                        golden_extra_weights=float(golden_extra_weights),
+                    )
+                else:
+                    stages = tuple(
+                        PreFusionStageConfig(
+                            layer=lname,
+                            rank=min(
+                                int(rank),
+                                int(self._targets[lname].out_features),
+                                int(self._targets[lname].in_features),
+                            ),
+                            lam_rel=float(lam_rel),
+                            mu_rel=float(mu_rel),
+                            error_threshold=float(spec_by_layer.get(lname, {}).get("error_threshold", 1.0)),
+                            residual_clamp=float(spec_by_layer.get(lname, {}).get("residual_clamp", 6.5)),
+                            max_per_sign=2000,
+                            width_weight_power=float(width_weight_power),
+                            tail_weight_beta=float(tail_weight_beta),
+                            min_width=min_width,
+                            max_width=max_width,
+                            sign_filter=sign_filter,
+                            subgraph_filter=subgraph_filter,
+                        )
+                        for lname in target_layers
+                    )
+                    deltas, metas = fit_pre_fusion_sequential(
+                        self._adapter,
+                        eligible_rows,
+                        self._datasets["golden"],
+                        golden_occ,
+                        stages,
+                        golden_extra_weights=float(golden_extra_weights),
+                    )
+                    meta = {"stages": metas}
+
+                payload_dict, raw_bytes = factorize_lowrank_patch(deltas, max_rank=int(rank))
+
+                # Measure quick support Q95 by width before rollback (read-only evaluation)
+                sup_exs = [r.example for r in eligible_rows]
+                sup_truth = np.array([float(r.truth) for r in eligible_rows], dtype=np.float64)
+                sup_w = np.array([int(getattr(r, "table_count", r.record.num_joins + 1)) for r in eligible_rows])
+                for lname, spec in payload_dict["layers"].items():
+                    self._adapter.apply_delta(lname, spec["left"].double() @ spec["right"].double())
+                after_lp, _ = self._adapter.forward_with_hooks(sup_exs, ())
+                after_q = np.exp(np.abs(after_lp - np.log(np.maximum(1.0, sup_truth))))
+                support_by_w = {}
+                for wval in sorted(set(sup_w.tolist())):
+                    m = sup_w == wval
+                    if m.any():
+                        support_by_w[f"w{wval}_q95"] = round(float(np.percentile(after_q[m], 95)), 2)
+
+                # Publish compact float32 factor handles into STORE and register lineage
+                patch_specs = []
+                for lname, spec in payload_dict["layers"].items():
+                    pub = self._publish({
+                        f"{lname}_left": spec["left"].numpy(),
+                        f"{lname}_right": spec["right"].numpy(),
+                    })
+                    lh, rh = pub[f"{lname}_left"], pub[f"{lname}_right"]
+                    if self._lineage is not None:
+                        self._lineage.register_solver_factors(lname, lh, rh)
+                    patch_specs.append({"layer": lname, "left": lh, "right": rh})
+
+                unfold_info = meta.get("stages", {}).get("stage3_nullspace_unfold") if isinstance(meta.get("stages"), dict) else None
+                result = self._reply(
+                    "ok",
+                    mode=mode,
+                    patch_bytes=len(raw_bytes),
+                    patches=patch_specs,
+                    support_q95_by_width=support_by_w,
+                    unfold_golden_rms=None if unfold_info is None else round(float(unfold_info["golden_rms"]), 4),
+                )
+            except Exception as exc:
+                result = self._reply("error", code="solver_failed", detail=str(exc)[:180])
+            finally:
+                if snapshot:
+                    self._restore(snapshot)
+            if self._closed or (snapshot and not _weights_unchanged(snapshot)):
+                self._closed = True
+                return self._reply("error", code="rollback_failed")
+            return result
 
     @torch.no_grad()
     def apply_patch_and_judge(self, *, layer=None, left=None, right=None, patches=None):
