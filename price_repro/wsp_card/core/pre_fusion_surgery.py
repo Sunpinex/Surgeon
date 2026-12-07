@@ -62,6 +62,9 @@ class PreFusionStageConfig:
     match_anchor_width: bool = False
     sign_filter: str | None = None
     subgraph_filter: tuple[str, ...] | None = None
+    # Universal Stage-1 near-tie jitter suppression: deadzone + low-error normal protection in C0
+    deadzone_threshold: float = 0.0
+    low_error_c0_weight: float = 1.0
 
 
 def default_price_plan_critical_stages() -> tuple[PreFusionStageConfig, ...]:
@@ -212,34 +215,42 @@ def default_stages_for_adapter(
 
 
 def default_mscn_stages() -> tuple[PreFusionStageConfig, ...]:
-    """Verified two-stage pre-fusion recipe for MSCN (hidden_layer -> output)."""
+    """Verified two-stage pre-fusion recipe for MSCN (hidden_layer -> output, 0/500 Golden)."""
     return (
         PreFusionStageConfig(
             layer="hidden_layer",
-            rank=8,
-            lam_rel=1e-3,
-            mu_rel=0.15,
-            anchor_weight=5.0,
-            error_threshold=0.7,
-            clean_threshold=0.3,
-            residual_clamp=3.5,
+            rank=16,
+            lam_rel=1e-4,
+            mu_rel=0.010,
+            anchor_weight=2.0,
+            error_threshold=0.5,
+            deadzone_threshold=0.5,
+            clean_threshold=0.5,
+            low_error_c0_weight=0.0,
+            residual_clamp=6.0,
+            width_weight_power=0.3,
+            tail_weight_beta=1.0,
             use_soft_nullspace=True,
-            depth_matched_c0=True,
-            max_per_sign=2000,
+            depth_matched_c0=False,
+            max_per_sign=3000,
             seed=42,
         ),
         PreFusionStageConfig(
             layer="output",
             rank=1,
-            lam_rel=1e-3,
-            mu_rel=0.10,
-            anchor_weight=5.0,
-            error_threshold=0.7,
-            clean_threshold=0.3,
-            residual_clamp=3.5,
+            lam_rel=1e-4,
+            mu_rel=0.010,
+            anchor_weight=2.0,
+            error_threshold=0.5,
+            deadzone_threshold=0.5,
+            clean_threshold=0.5,
+            low_error_c0_weight=0.0,
+            residual_clamp=6.0,
+            width_weight_power=0.3,
+            tail_weight_beta=1.0,
             use_soft_nullspace=True,
-            depth_matched_c0=True,
-            max_per_sign=2000,
+            depth_matched_c0=False,
+            max_per_sign=3000,
             seed=42,
         ),
     )
@@ -478,24 +489,27 @@ def fit_pre_fusion_stage(
     if config.sign_filter not in (None, "over", "under"):
         raise ValueError("sign_filter must be None, 'over', or 'under'")
 
+    effective_err_th = max(float(config.error_threshold), float(config.deadzone_threshold))
+    effective_clean_th = max(float(config.clean_threshold), float(config.deadzone_threshold))
+
     over_idx = (
-        np.where(eligible_bad_mask & (residuals > config.error_threshold))[0]
+        np.where(eligible_bad_mask & (residuals > effective_err_th))[0]
         if config.sign_filter in (None, "over")
         else np.empty(0, dtype=np.int64)
     )
     under_idx = (
-        np.where(eligible_bad_mask & (residuals < -config.error_threshold))[0]
+        np.where(eligible_bad_mask & (residuals < -effective_err_th))[0]
         if config.sign_filter in (None, "under")
         else np.empty(0, dtype=np.int64)
     )
-    all_clean_idx = np.where(np.abs(residuals) < config.clean_threshold)[0]
+    all_clean_idx = np.where(np.abs(residuals) < effective_clean_th)[0]
     if config.match_anchor_width and (config.min_width is not None or config.max_width is not None):
         width_mask = np.ones(len(rows), dtype=bool)
         if config.min_width is not None:
             width_mask &= widths >= config.min_width
         if config.max_width is not None:
             width_mask &= widths <= config.max_width
-        matched_clean = np.where(width_mask & (np.abs(residuals) < config.clean_threshold))[0]
+        matched_clean = np.where(width_mask & (np.abs(residuals) < effective_clean_th))[0]
         clean_idx = matched_clean if len(matched_clean) > 0 else all_clean_idx
     else:
         clean_idx = all_clean_idx
@@ -595,11 +609,11 @@ def fit_pre_fusion_stage(
             adapter, golden_examples, golden_occurrences, config.layer, batch_size=batch_size
         )
         c0_gold = c0_gold.to(device=device, dtype=torch.float64)
-        if config.depth_matched_c0 and len(clean_idx) > 0:
+        if config.depth_matched_c0 and len(clean_idx) > 0 and config.low_error_c0_weight > 0:
             x_clean = keys_all[clean_idx]
-            n_clean = len(clean_idx)
+            n_clean = float(len(clean_idx)) * float(config.low_error_c0_weight)
             w_gold = float(n_gold) * float(golden_extra_weights)
-            c0 = (c0_gold * w_gold + (x_clean.T @ x_clean)) / (w_gold + float(n_clean))
+            c0 = (c0_gold * w_gold + float(config.low_error_c0_weight) * (x_clean.T @ x_clean)) / (w_gold + n_clean)
         else:
             c0 = c0_gold
         mean_diag = max(1e-12, float(torch.mean(torch.diag(c0)).item()))

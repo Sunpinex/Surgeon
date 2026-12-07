@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -92,6 +93,21 @@ class WorkloadDiagnosisResult:
         }
 
 
+class PipelineState(str, Enum):
+    """Strict verification lifecycle states for WSP-Card patches.
+
+    Omitting ``judge_fn`` produces ``LOCAL_PATCH_READY`` and never marks a patch
+    as formally verified (``VAL_JUDGE_PASSED`` or ``HOLDOUT_VERIFIED``).
+    """
+
+    LOCAL_PATCH_READY = "LOCAL_PATCH_READY"
+    VAL_JUDGE_PASSED = "VAL_JUDGE_PASSED"
+    HOLDOUT_VERIFIED = "HOLDOUT_VERIFIED"
+    REFUSED = "refused"
+    INSUFFICIENT_FIT = "insufficient_fit"
+    JUDGE_REJECTED = "judge_rejected"
+
+
 @dataclass(frozen=True)
 class JudgeVerdict:
     """Outcome returned by an external judge callback (e.g., 4-gate PG EXPLAIN judge)."""
@@ -99,6 +115,7 @@ class JudgeVerdict:
     passed: bool
     summary: dict[str, Any] = field(default_factory=dict)
     reason: str = ""
+    scope: str = "val_judge"  # "val_judge" | "holdout"
 
 
 JudgeCallback = Callable[[BaseCardAdapter, int], JudgeVerdict | Mapping[str, Any]]
@@ -133,9 +150,14 @@ class WSPCardResult:
     judge_report: dict[str, Any] | None = None
     refusal_report: dict[str, Any] | None = None
 
+    @property
+    def is_formally_verified(self) -> bool:
+        return self.status in (PipelineState.VAL_JUDGE_PASSED.value, PipelineState.HOLDOUT_VERIFIED.value)
+
     def as_summary(self) -> dict[str, Any]:
         return {
             "status": self.status,
+            "is_formally_verified": self.is_formally_verified,
             "patch_bytes": self.patch_bytes,
             "patch_sha256": self.patch_sha256,
             "patch_ranks": dict(self.patch_ranks),
@@ -382,6 +404,7 @@ def run_wsp_card_pipeline(
     config: WSPCardPipelineConfig = WSPCardPipelineConfig(),
     *,
     judge_fn: JudgeCallback | None = None,
+    judge_scope: str = "val_judge",
     patch_output_path: str | Path | None = None,
     probe_result: dict | None = None,
     sources_by_uid: Mapping[str, Iterable[str]] | None = None,
@@ -477,16 +500,20 @@ def run_wsp_card_pipeline(
     patch_sha256 = sha256(raw_bytes).hexdigest()
     patch_ranks = {name: int(spec["rank"]) for name, spec in payload["layers"].items()}
 
+    if judge_scope not in ("val_judge", "holdout"):
+        raise ValueError("judge_scope must be 'val_judge' or 'holdout'")
     judge_report: dict[str, Any] | None = None
+    final_status = PipelineState.LOCAL_PATCH_READY.value
     try:
         for layer_name, delta in deployed_deltas.items():
             adapter.apply_delta(layer_name, delta)
         if judge_fn is not None:
-            passed, judge_report = _parse_judge_verdict(judge_fn(adapter, patch_bytes))
+            raw_verdict = judge_fn(adapter, patch_bytes)
+            passed, judge_report = _parse_judge_verdict(raw_verdict)
             if not passed:
                 adapter.rollback()
                 return WSPCardResult(
-                    status="judge_rejected",
+                    status=PipelineState.JUDGE_REJECTED.value,
                     diagnosis=diagnosis,
                     deltas=deployed_deltas,
                     stage_metas=tuple(stage_metas),
@@ -495,6 +522,11 @@ def run_wsp_card_pipeline(
                     patch_ranks=patch_ranks,
                     judge_report=judge_report,
                 )
+            resolved_scope = raw_verdict.scope if isinstance(raw_verdict, JudgeVerdict) else judge_scope
+            if resolved_scope == "holdout" or judge_scope == "holdout":
+                final_status = PipelineState.HOLDOUT_VERIFIED.value
+            else:
+                final_status = PipelineState.VAL_JUDGE_PASSED.value
     except Exception:
         adapter.rollback()
         raise
@@ -510,7 +542,7 @@ def run_wsp_card_pipeline(
         adapter.rollback()
 
     return WSPCardResult(
-        status="committed",
+        status=final_status,
         diagnosis=diagnosis,
         deltas=deployed_deltas,
         stage_metas=tuple(stage_metas),
@@ -526,6 +558,7 @@ __all__ = [
     "DiagnosticConfig",
     "JudgeCallback",
     "JudgeVerdict",
+    "PipelineState",
     "RouteAndUnfoldConfig",
     "WSPCardPipelineConfig",
     "WSPCardResult",

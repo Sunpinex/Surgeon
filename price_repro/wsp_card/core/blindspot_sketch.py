@@ -98,6 +98,10 @@ class BlindspotSketchPatch:
         }
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
+    def compile(self) -> "CompiledBlindspotSketch":
+        """Precompile integer slot tables and contiguous weight vectors for <0.02 ms inference."""
+        return CompiledBlindspotSketch(self)
+
     @classmethod
     def from_bytes(cls, raw: bytes) -> "BlindspotSketchPatch":
         payload = json.loads(raw.decode("utf-8"))
@@ -497,41 +501,324 @@ def fit_blindspot_sketch(
     return BlindspotSketchPatch(schema=1, entries=tuple(entries))
 
 
+_OFFSET_CENTERS_ARR = np.asarray((-2.0, -1.2, -0.6, 0.0, 0.6, 1.2, 2.0), dtype=np.float64)
+_OFFSET_SIGMA = 0.45
+_RATIO_CENTERS_SHORT = np.asarray((-0.5, -0.15, 0.0, 0.08, 0.2, 0.5), dtype=np.float64)
+_RATIO_CENTERS_LONG = np.asarray((-0.3, 0.0, 0.3), dtype=np.float64)
+_RATIO_SIGMA = 0.15
+_RBF_CENTERS_ARR = np.asarray(_RBF_CENTERS, dtype=np.float64)
+_GRID_CENTERS_ARR = np.asarray(_GRID_CENTERS, dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class _CompiledEntry:
+    entry: SubgraphSketchEntry
+    col_pair_to_slot: dict[tuple[str, str], int]
+    col_mins: np.ndarray
+    col_maxs: np.ndarray
+    inv_spans: np.ndarray
+    weights: np.ndarray
+    inv_base_scale: float
+    ratio_centers: np.ndarray
+
+
+class CompiledBlindspotSketch:
+    """Precompiled integer-slot vectorized evaluator for ``BlindspotSketchPatch``."""
+
+    def __init__(self, patch: BlindspotSketchPatch):
+        self.patch = patch
+        self.lookup: dict[tuple[str, str], _CompiledEntry] = {}
+        self.valid_flt_sigs: frozenset[str] = frozenset(e.filter_cols_sig for e in patch.entries)
+        self.valid_col_sets: frozenset[frozenset[tuple[str, str]]] = frozenset(
+            frozenset(
+                (c.split(".", 1)[0], c.split(".", 1)[1])
+                for c in e.columns
+                if "." in c
+            )
+            for e in patch.entries
+        )
+        self._flt_sig_cache: dict[frozenset[tuple[str, str]], str] = {}
+        self._sub_sig_cache: dict[tuple[frozenset[str], frozenset[tuple[str, str, str, str]]], str] = {}
+        for entry in patch.entries:
+            pair_to_slot: dict[tuple[str, str], int] = {}
+            for slot, col_str in enumerate(entry.columns):
+                if "." in col_str:
+                    t, c = col_str.split(".", 1)
+                    pair_to_slot[(t, c)] = slot
+            col_set = frozenset(pair_to_slot.keys())
+            self._flt_sig_cache[col_set] = entry.filter_cols_sig
+            cmins = np.asarray(entry.col_mins, dtype=np.float64)
+            cmaxs = np.asarray(entry.col_maxs, dtype=np.float64)
+            inv_spans = 1.0 / np.maximum(1e-9, cmaxs - cmins)
+            ce = _CompiledEntry(
+                entry=entry,
+                col_pair_to_slot=pair_to_slot,
+                col_mins=cmins,
+                col_maxs=cmaxs,
+                inv_spans=inv_spans,
+                weights=np.ascontiguousarray(entry.weights, dtype=np.float64),
+                inv_base_scale=1.0 / max(1e-6, float(entry.base_log_scale)),
+                ratio_centers=_RATIO_CENTERS_SHORT if len(entry.columns) <= 4 else _RATIO_CENTERS_LONG,
+            )
+            if entry.subgraph_offsets is not None:
+                for sub_sig in entry.subgraph_offsets:
+                    self.lookup[(sub_sig, entry.filter_cols_sig)] = ce
+            else:
+                self.lookup[entry.signature_key] = ce
+
+    def predict_batch(
+        self,
+        queries: Sequence[Query],
+        base_log_preds: Sequence[float],
+        *,
+        database: str = "",
+        precomputed_sigs: Sequence[tuple[str, str]] | None = None,
+    ) -> tuple[np.ndarray, int]:
+        n = len(queries)
+        deltas = np.zeros(n, dtype=np.float64)
+        if not self.lookup or n == 0:
+            return deltas, 0
+
+        # Fast-path signature matching grouped by compiled entry
+        grouped: dict[int, tuple[_CompiledEntry, list[int], list[str]]] = {}
+        hits = 0
+        lookup = self.lookup
+        valid_flts = self.valid_flt_sigs
+        if precomputed_sigs is not None:
+            for idx, sig in enumerate(precomputed_sigs):
+                ce = lookup.get(sig)
+                if ce is None:
+                    continue
+                hits += 1
+                key = id(ce)
+                bucket = grouped.get(key)
+                if bucket is None:
+                    grouped[key] = (ce, [idx], [sig[0]])
+                else:
+                    bucket[1].append(idx)
+                    bucket[2].append(sig[0])
+        else:
+            flt_cache = self._flt_sig_cache
+            sub_cache = self._sub_sig_cache
+            for idx, q in enumerate(queries):
+                flts = q.filters
+                if not flts:
+                    continue
+                col_set = frozenset((p.column.table, p.column.name) for p in flts)
+                flt_sig = flt_cache.get(col_set)
+                if flt_sig is None:
+                    continue
+                jkey = (
+                    database,
+                    frozenset(q.tables),
+                    frozenset(
+                        (j.left.table, j.left.name, j.right.table, j.right.name)
+                        for j in q.joins
+                    ),
+                )
+                sub_sig = sub_cache.get(jkey)
+                if sub_sig is None:
+                    sub_sig = join_subgraph_signature(q, database=database)
+                    sub_cache[jkey] = sub_sig
+                ce = lookup.get((sub_sig, flt_sig))
+                if ce is None:
+                    continue
+                hits += 1
+                key = id(ce)
+                bucket = grouped.get(key)
+                if bucket is None:
+                    grouped[key] = (ce, [idx], [sub_sig])
+                else:
+                    bucket[1].append(idx)
+                    bucket[2].append(sub_sig)
+
+        if not hits:
+            return deltas, 0
+
+        base_arr_all = np.asarray(base_log_preds, dtype=np.float64)
+        for ce, idxs, sub_sigs in grouped.values():
+            m = len(idxs)
+            k = len(ce.entry.columns)
+            slot_map = ce.col_pair_to_slot
+            lo_mat = np.full((m, k), -math.inf, dtype=np.float64)
+            hi_mat = np.full((m, k), math.inf, dtype=np.float64)
+            has_lo = np.zeros((m, k), dtype=np.float64)
+            has_hi = np.zeros((m, k), dtype=np.float64)
+            is_eq = np.zeros((m, k), dtype=np.float64)
+
+            for r_i, q_idx in enumerate(idxs):
+                for pred in queries[q_idx].filters:
+                    slot = slot_map.get((pred.column.table, pred.column.name))
+                    if slot is None:
+                        continue
+                    v = pred.value
+                    val = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else _literal_to_float(v)
+                    if not math.isfinite(val):
+                        continue
+                    op = pred.op
+                    if op == "=":
+                        is_eq[r_i, slot] = 1.0
+                        has_lo[r_i, slot] = 1.0
+                        has_hi[r_i, slot] = 1.0
+                        if val > lo_mat[r_i, slot]:
+                            lo_mat[r_i, slot] = val
+                        if val < hi_mat[r_i, slot]:
+                            hi_mat[r_i, slot] = val
+                    elif op == ">=" or op == ">":
+                        has_lo[r_i, slot] = 1.0
+                        if val > lo_mat[r_i, slot]:
+                            lo_mat[r_i, slot] = val
+                    elif op == "<=" or op == "<":
+                        has_hi[r_i, slot] = 1.0
+                        if val < hi_mat[r_i, slot]:
+                            hi_mat[r_i, slot] = val
+
+            z_norm = np.clip((base_arr_all[idxs] - ce.entry.base_log_mean) * ce.inv_base_scale, -4.0, 4.0)
+            cmin_row = ce.col_mins[None, :]
+            cmax_row = ce.col_maxs[None, :]
+            r_lo = np.where(has_lo > 0.5, lo_mat, cmin_row)
+            r_hi = np.where(has_hi > 0.5, hi_mat, cmax_row)
+            swap_r = r_hi < r_lo
+            if swap_r.any():
+                r_lo_new = np.where(swap_r, r_hi, r_lo)
+                r_hi = np.where(swap_r, r_lo, r_hi)
+                r_lo = r_lo_new
+            r_mid = 0.5 * (r_lo + r_hi)
+            r_span = np.maximum(0.0, r_hi - r_lo)
+
+            n_lo = np.where(has_lo > 0.5, np.clip((lo_mat - cmin_row) * ce.inv_spans[None, :], -0.5, 1.5), 0.0)
+            n_hi = np.where(has_hi > 0.5, np.clip((hi_mat - cmin_row) * ce.inv_spans[None, :], -0.5, 1.5), 1.0)
+            swap_n = n_hi < n_lo
+            if swap_n.any():
+                n_lo_new = np.where(swap_n, n_hi, n_lo)
+                n_hi = np.where(swap_n, n_lo, n_hi)
+                n_lo = n_lo_new
+            only_lo = (has_lo > 0.5) & (has_hi < 0.5)
+            only_hi = (has_hi > 0.5) & (has_lo < 0.5)
+            n_anchor = np.where(only_lo, n_lo, np.where(only_hi, n_hi, 0.5 * (n_lo + n_hi)))
+            n_span = np.maximum(0.0, n_hi - n_lo)
+
+            blocks: list[np.ndarray] = [
+                np.ones((m, 1), dtype=np.float64),
+                z_norm[:, None],
+                (z_norm * z_norm)[:, None],
+            ]
+            for c_i in range(k):
+                na = n_anchor[:, c_i]
+                ns = n_span[:, c_i]
+                rbf_1d = np.exp(-0.5 * ((na[:, None] - _RBF_CENTERS_ARR[None, :]) / _RBF_SIGMA) ** 2)
+                blocks.append(
+                    np.column_stack([
+                        n_lo[:, c_i],
+                        n_hi[:, c_i],
+                        na,
+                        ns,
+                        np.log1p(ns * 100.0),
+                        is_eq[:, c_i],
+                        has_lo[:, c_i],
+                        has_hi[:, c_i],
+                        rbf_1d,
+                        na * z_norm,
+                        ns * z_norm,
+                    ])
+                )
+
+            rc = ce.ratio_centers
+            for a in range(k):
+                for b in range(a + 1, k):
+                    ma, mb = n_anchor[:, a], n_anchor[:, b]
+                    la, lb = n_lo[:, a], n_lo[:, b]
+                    ha, hb = n_hi[:, a], n_hi[:, b]
+                    sa, sb = n_span[:, a], n_span[:, b]
+                    n_scale = np.maximum(1e-4, 0.5 * (sa + sb))
+                    n_rel_off = np.clip((mb - ma) / n_scale, -4.0, 4.0)
+                    n_ov_len = np.maximum(0.0, np.minimum(ha, hb) - np.maximum(la, lb))
+                    n_ov_frac = n_ov_len / np.maximum(1e-6, np.minimum(sa, sb) + 1e-6)
+
+                    rma, rmb = r_mid[:, a], r_mid[:, b]
+                    rla, rlb = r_lo[:, a], r_lo[:, b]
+                    rha, rhb = r_hi[:, a], r_hi[:, b]
+                    rsa, rsb = r_span[:, a], r_span[:, b]
+                    r_scale = np.maximum(1e-4, 0.5 * (rsa + rsb))
+                    r_rel_off = np.clip((rmb - rma) / r_scale, -4.0, 4.0)
+                    r_ov_len = np.maximum(0.0, np.minimum(rha, rhb) - np.maximum(rla, rlb))
+                    r_ov_frac = np.minimum(1.0, r_ov_len / np.maximum(1e-6, np.minimum(rsa, rsb) + 1e-6))
+                    r_disjoint = (r_ov_len <= 0.0).astype(np.float64)
+                    log_ratio = np.clip(np.log((np.abs(rmb) + 1.0) / (np.abs(rma) + 1.0)), -6.0, 6.0)
+                    lr_hb_la = np.clip(np.log((np.abs(rhb) + 1.0) / (np.abs(rla) + 1.0)), -6.0, 6.0)
+                    lr_ha_lb = np.clip(np.log((np.abs(rha) + 1.0) / (np.abs(rlb) + 1.0)), -6.0, 6.0)
+
+                    blocks.append(
+                        np.column_stack([
+                            ma * mb, la * hb, ha * lb, sa * sb, np.abs(ma - mb),
+                            n_rel_off, np.abs(n_rel_off), n_ov_frac, n_ov_frac * z_norm,
+                            r_rel_off, np.abs(r_rel_off), r_ov_frac, r_ov_frac * z_norm,
+                            r_disjoint, r_disjoint * z_norm,
+                            log_ratio, log_ratio * z_norm,
+                            lr_hb_la, lr_hb_la * z_norm,
+                            lr_ha_lb, lr_ha_lb * z_norm,
+                        ])
+                    )
+                    rb1 = np.exp(-0.5 * ((lr_hb_la[:, None] - rc[None, :]) / _RATIO_SIGMA) ** 2)
+                    rb2 = np.exp(-0.5 * ((lr_ha_lb[:, None] - rc[None, :]) / _RATIO_SIGMA) ** 2)
+                    rb3 = np.exp(-0.5 * ((log_ratio[:, None] - rc[None, :]) / _RATIO_SIGMA) ** 2)
+                    # Interleave [rb1_j, rb2_j, rb3_j, rb1_j*z, rb2_j*z, rb3_j*z] per center j
+                    rc_cols = []
+                    for j in range(len(rc)):
+                        rc_cols.extend([rb1[:, j], rb2[:, j], rb3[:, j], rb1[:, j] * z_norm, rb2[:, j] * z_norm, rb3[:, j] * z_norm])
+                    blocks.append(np.column_stack(rc_cols))
+
+                    ob1 = np.exp(-0.5 * ((n_rel_off[:, None] - _OFFSET_CENTERS_ARR[None, :]) / _OFFSET_SIGMA) ** 2)
+                    ob2 = np.exp(-0.5 * ((r_rel_off[:, None] - _OFFSET_CENTERS_ARR[None, :]) / _OFFSET_SIGMA) ** 2)
+                    off_cols = []
+                    for j in range(len(_OFFSET_CENTERS_ARR)):
+                        off_cols.extend([ob1[:, j], ob2[:, j]])
+                    blocks.append(np.column_stack(off_cols))
+
+                    ga = np.exp(-0.5 * ((ma[:, None] - _GRID_CENTERS_ARR[None, :]) / _GRID_SIGMA) ** 2)
+                    gb = np.exp(-0.5 * ((mb[:, None] - _GRID_CENTERS_ARR[None, :]) / _GRID_SIGMA) ** 2)
+                    grid = (ga[:, :, None] * gb[:, None, :]).reshape(m, -1)
+                    blocks.append(grid)
+
+            phi = np.hstack(blocks)
+            raw = phi @ ce.weights
+            if ce.entry.subgraph_offsets is not None:
+                offs = np.asarray([float(ce.entry.subgraph_offsets.get(ss, 0.0)) for ss in sub_sigs], dtype=np.float64)
+                raw = raw + offs
+            raw = np.clip(raw, -ce.entry.max_abs_delta, ce.entry.max_abs_delta)
+            deltas[idxs] = raw
+
+        return deltas, hits
+
+
+_COMPILED_CACHE: dict[int, tuple[BlindspotSketchPatch, CompiledBlindspotSketch]] = {}
+
+
+def _get_compiled(sketch: BlindspotSketchPatch) -> CompiledBlindspotSketch:
+    key = id(sketch)
+    cached = _COMPILED_CACHE.get(key)
+    if cached is not None and cached[0] is sketch:
+        return cached[1]
+    compiled = sketch.compile()
+    if len(_COMPILED_CACHE) > 64:
+        _COMPILED_CACHE.clear()
+    _COMPILED_CACHE[key] = (sketch, compiled)
+    return compiled
+
+
 def predict_sketch_log_deltas(
     queries: Sequence[Query],
     base_log_preds: Sequence[float],
     sketch: BlindspotSketchPatch,
     *,
     database: str = "",
+    precomputed_sigs: Sequence[tuple[str, str]] | None = None,
 ) -> tuple[np.ndarray, int]:
     """Return per-query log-space corrections (exact 0.0 for every non-blindspot query)."""
-    lookup = sketch.lookup_map()
-    deltas = np.zeros(len(queries), dtype=np.float64)
-    hits = 0
-    if not lookup:
-        return deltas, 0
-    weight_cache = {id(e): np.asarray(e.weights, dtype=np.float64) for e in sketch.entries}
-    for idx, (q, base_lp) in enumerate(zip(queries, base_log_preds, strict=True)):
-        sub_sig = join_subgraph_signature(q, database=database)
-        sig = (sub_sig, filter_columns_signature(q))
-        entry = lookup.get(sig)
-        if entry is None:
-            continue
-        phi = _featurize_query(
-            q,
-            float(base_lp),
-            entry.columns,
-            entry.col_mins,
-            entry.col_maxs,
-            entry.base_log_mean,
-            entry.base_log_scale,
-        )
-        raw = float(np.dot(phi, weight_cache[id(entry)]))
-        if entry.subgraph_offsets is not None:
-            raw += float(entry.subgraph_offsets.get(sub_sig, 0.0))
-        deltas[idx] = max(-entry.max_abs_delta, min(entry.max_abs_delta, raw))
-        hits += 1
-    return deltas, hits
+    compiled = _get_compiled(sketch)
+    return compiled.predict_batch(
+        queries, base_log_preds, database=database, precomputed_sigs=precomputed_sigs
+    )
 
 
 def apply_blindspot_sketch_cards(
@@ -541,19 +828,92 @@ def apply_blindspot_sketch_cards(
     *,
     database: str = "",
     upper_bounds: Sequence[float] | None = None,
+    min_card: float = 1.0,
+    precomputed_sigs: Sequence[tuple[str, str]] | None = None,
 ) -> tuple[np.ndarray, int]:
     """Apply Track-B sketch corrections in cardinality space with exact 0-touch isolation."""
     base_arr = np.asarray(base_cards, dtype=np.float64)
     base_logs = np.log(np.maximum(1.0, base_arr))
-    deltas, hits = predict_sketch_log_deltas(queries, base_logs, sketch, database=database)
+    deltas, hits = predict_sketch_log_deltas(
+        queries, base_logs, sketch, database=database, precomputed_sigs=precomputed_sigs
+    )
     out = np.array(base_arr, copy=True)
     if hits:
         mask = deltas != 0.0
-        out[mask] = np.exp(np.maximum(0.0, base_logs[mask] + deltas[mask]))
+        out[mask] = np.maximum(float(min_card), np.exp(np.maximum(0.0, base_logs[mask] + deltas[mask])))
         if upper_bounds is not None:
             ub = np.asarray(upper_bounds, dtype=np.float64)
             out[mask] = np.minimum(ub[mask], out[mask])
     return out, hits
+
+
+def enforce_query_plan_bounds(
+    cand_map: Mapping[str, float],
+    sql_by_key: Mapping[str, str],
+    upper_by_key: Mapping[str, float],
+    width_by_sql: Mapping[str, int],
+    *,
+    min_w1_card: float = 1.0,
+    min_join_card: float = 1.0,
+    empty_w1_threshold: float = 1.8,
+    empty_super_join_threshold: float = 5.0,
+    base_map: Mapping[str, float] | None = None,
+    monotonic_tables: Mapping[str, frozenset[str]] | None = None,
+) -> dict[str, float]:
+    """Enforce deterministic physical bounds and empty-scan consistency for PG V7 replay.
+
+    1. Clamps every subquery strictly into ``[min_card, upper_bound]``.
+    2. When ``monotonic_tables`` maps each key to its table set:
+       - When a single-table scan (``w=1``) is suppressed into the near-empty regime
+         (``out[k] <= empty_w1_threshold`` and not lifted above ``base_map[k]``),
+         that scan snaps to ``1.0`` and any superset join whose own estimate is also
+         near-empty (``<= empty_super_join_threshold``) snaps consistently to ``1.0``,
+         preventing PG 13.1 ``Inner Unique`` divergence during fixed-plan replay.
+       - Any join cannot exceed the product of its disjoint children's estimated cardinalities.
+    """
+    out: dict[str, float] = {}
+    for k, raw in cand_map.items():
+        ub = float(upper_by_key.get(k, max(1.0, float(raw))))
+        w = int(width_by_sql.get(sql_by_key[k], 2))
+        floor = min(ub, float(min_w1_card if w == 1 else min_join_card))
+        val = float(raw)
+        if not math.isfinite(val):
+            val = floor
+        out[k] = min(ub, max(floor, val))
+
+    if monotonic_tables is not None:
+        # Step A: Identify suppressed near-empty w=1 base scans (purely from candidate/base estimates)
+        empty_tables: set[str] = set()
+        if empty_w1_threshold > 0.0:
+            for k, tset in monotonic_tables.items():
+                if len(tset) == 1 and k in out and out[k] <= float(empty_w1_threshold):
+                    if base_map is not None and k in base_map and out[k] > float(base_map[k]) + 1e-9:
+                        continue
+                    out[k] = min(float(upper_by_key.get(k, 1.0)), 1.0)
+                    empty_tables.update(tset)
+        # Step B: Propagate empty-scan consistency to near-empty superset joins
+        if empty_tables and empty_super_join_threshold > 0.0:
+            for k, tset in monotonic_tables.items():
+                if len(tset) >= 2 and k in out and (tset & empty_tables):
+                    if out[k] <= float(empty_super_join_threshold):
+                        out[k] = min(float(upper_by_key.get(k, 1.0)), 1.0)
+        # Step C: Product upper-bound monotonicity over disjoint children
+        ordered = sorted(out.keys(), key=lambda key: (len(monotonic_tables.get(key, frozenset())), key))
+        for k in ordered:
+            tset = monotonic_tables.get(k)
+            if not tset or len(tset) < 2:
+                continue
+            for k1 in ordered:
+                t1 = monotonic_tables.get(k1)
+                if not t1 or len(t1) >= len(tset) or not (t1 < tset):
+                    continue
+                rem = tset - t1
+                for k2 in ordered:
+                    if monotonic_tables.get(k2) == rem:
+                        prod_ub = out[k1] * out[k2]
+                        if out[k] > prod_ub:
+                            out[k] = max(float(min_join_card), prod_ub)
+    return out
 
 
 def save_blindspot_sketch(path: str | Path, sketch: BlindspotSketchPatch) -> dict[str, Any]:
@@ -575,10 +935,12 @@ def load_blindspot_sketch(path: str | Path) -> BlindspotSketchPatch:
 
 __all__ = [
     "BlindspotSketchPatch",
+    "CompiledBlindspotSketch",
     "MAX_SKETCH_ENTRY_BYTES",
     "SketchFitConfig",
     "SubgraphSketchEntry",
     "apply_blindspot_sketch_cards",
+    "enforce_query_plan_bounds",
     "fit_blindspot_sketch",
     "load_blindspot_sketch",
     "predict_sketch_log_deltas",

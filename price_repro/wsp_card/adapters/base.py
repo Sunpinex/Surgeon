@@ -1,11 +1,20 @@
-"""Forward-only adapter interface for weight-space surgery."""
+"""Forward-only capability-tiered adapter interface for WSP-Card Universal."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from typing import TypedDict
+from enum import Enum
+from typing import Any, TypedDict
 
 import numpy as np
 from torch import Tensor, nn
+
+
+class CapabilityTier(str, Enum):
+    """Architectural editability tiers for model-agnostic routing."""
+
+    TIER1_E2E_WHITEBOX = "TIER1_E2E_WHITEBOX"
+    TIER2_DECOUPLED = "TIER2_DECOUPLED"  # Reserved enum slot (not edited internally in V-Universal)
+    TIER3_BLACKBOX = "TIER3_BLACKBOX"
 
 
 class LayerCapture(TypedDict):
@@ -17,7 +26,7 @@ class LayerCapture(TypedDict):
 class BaseCardAdapter(ABC):
     @abstractmethod
     def get_surgical_targets(self) -> dict[str, nn.Linear]:
-        """Return the named linear layers open to weight edits."""
+        """Return the named linear layers open to weight edits (empty for Tier-3 blackbox)."""
 
     @abstractmethod
     def get_patchable_bottlenecks(self) -> list[str]:
@@ -39,6 +48,33 @@ class BaseCardAdapter(ABC):
     @abstractmethod
     def rollback(self) -> None:
         """Restore every edited weight to the clean snapshot."""
+
+    def capability_tier(self) -> CapabilityTier:
+        """Declare architectural capability tier for the Universal Causal Router."""
+        return (
+            CapabilityTier.TIER1_E2E_WHITEBOX
+            if self.get_surgical_targets()
+            else CapabilityTier.TIER3_BLACKBOX
+        )
+
+    def predict_cardinalities(self, batch: Sequence) -> np.ndarray:
+        """Predict positive scalar cardinalities (default decodes ``forward_with_hooks``)."""
+        log_cards, _ = self.forward_with_hooks(batch, ())
+        return np.maximum(1.0, np.exp(np.asarray(log_cards, dtype=np.float64)))
+
+    def forward_with_oracle_table_dist(
+        self,
+        batch: Sequence,
+        table_name: str,
+        true_table_dist: Any,
+    ) -> np.ndarray | None:
+        """Optional read-only diagnostic hook for Tier-3 decoupled models (e.g. DistJoin).
+
+        Replaces a single table's estimated distribution with its exact ground-truth
+        distribution during read-only forward evaluation to decompose single-table
+        estimation bias vs cross-table conditional independence failure.
+        """
+        return None
 
     def default_head_layer(self) -> str:
         """Return the model's final readout linear layer name for diagnosis & surgery."""
@@ -117,3 +153,37 @@ class BaseCardAdapter(ABC):
                 **base,
             },
         )
+
+
+class BlackboxCardAdapter(BaseCardAdapter):
+    """Base adapter for ``TIER3_BLACKBOX`` / decoupled estimators routed directly to Track B."""
+
+    def capability_tier(self) -> CapabilityTier:
+        return CapabilityTier.TIER3_BLACKBOX
+
+    def get_surgical_targets(self) -> dict[str, nn.Linear]:
+        return {}
+
+    def get_patchable_bottlenecks(self) -> list[str]:
+        return []
+
+    @abstractmethod
+    def predict_cardinalities(self, batch: Sequence) -> np.ndarray:
+        """Return nonnegative estimated cardinalities for each query in ``batch``."""
+
+    def forward_with_hooks(
+        self,
+        batch: Sequence,
+        capture_layers: Sequence[str],
+        hook_fns: Mapping[str, Callable[[Tensor], Tensor]] | None = None,
+    ) -> tuple[np.ndarray, dict[str, LayerCapture]]:
+        if capture_layers or hook_fns:
+            raise NotImplementedError("TIER3_BLACKBOX adapters do not expose internal weight/layer hooks")
+        cards = np.asarray(self.predict_cardinalities(batch), dtype=np.float64)
+        return np.log(np.maximum(1.0, cards)), {}
+
+    def apply_delta(self, layer_name: str, delta_W: Tensor) -> None:
+        raise NotImplementedError("TIER3_BLACKBOX adapters route strictly to Track B without weight edits")
+
+    def rollback(self) -> None:
+        return None

@@ -32,7 +32,9 @@ from wsp_card.adapters import PRICEAdapter
 from wsp_card.core.blindspot_sketch import (
     SketchFitConfig,
     apply_blindspot_sketch_cards,
+    enforce_query_plan_bounds,
     fit_blindspot_sketch,
+    predict_sketch_log_deltas,
 )
 from wsp_card.core.pg_judge import AuditItem, _q_error, _summary, digest as pg_digest
 from wsp_card.core.pre_fusion_surgery import summarize_subgraph_pathology
@@ -51,8 +53,13 @@ def _pg_cmd(pg_ctl: Path, data: Path, *args: str):
     return subprocess.run([str(pg_ctl), "-D", str(data), *args], capture_output=True, text=True)
 
 
-def _eval_split_with_sql_predictor(client, stmts, roots, sql_predictor, quota: int, cache, record_cache: bool):
+def _eval_split_with_sql_predictor(client, stmts, roots, sql_predictor, quota: int, cache, record_cache: bool, *, schema=None):
     by_kind = {"root": [], "subquery": []}
+    width_by_sql = {s: int(st.width) for s, st in stmts.items()}
+    tables_by_sql = {}
+    if schema is not None:
+        for s in stmts:
+            tables_by_sql[s] = frozenset(parse_sql(s, schema).tables)
     for _ord, uid, root_sql, child_sql, desc, child_desc in roots:
         for kind, sql, raw in [("root", root_sql, desc), ("subquery", child_sql, child_desc)]:
             if raw is None:
@@ -60,14 +67,21 @@ def _eval_split_with_sql_predictor(client, stmts, roots, sql_predictor, quota: i
             rk, mapping = json.loads(raw)
             truth = {k: stmts[s].truth for k, s in mapping.items()}
             base = {k: stmts[s].baseline for k, s in mapping.items()}
+            upper = {k: stmts[s].upper for k, s in mapping.items()}
             if sql_predictor is None:
                 cand = dict(base)
             else:
-                cand = {
-                    k: min(float(stmts[s].upper), max(0.0, float(sql_predictor(s, stmts[s].baseline))))
+                raw_cand = {
+                    k: float(sql_predictor(s, stmts[s].baseline))
                     for k, s in mapping.items()
                 }
-            upper = {k: stmts[s].upper for k, s in mapping.items()}
+                mono_tables = {k: tables_by_sql[s] for k, s in mapping.items() if s in tables_by_sql} if tables_by_sql else None
+                cand = enforce_query_plan_bounds(
+                    raw_cand, mapping, upper, width_by_sql,
+                    min_w1_card=1.0, min_join_card=1.0,
+                    empty_w1_threshold=1.8, empty_super_join_threshold=5.0,
+                    base_map=base, monotonic_tables=mono_tables,
+                )
             by_kind[kind].append(AuditItem(uid, "val_judge", kind, sql, rk, truth, base, cand, upper))
 
     metrics = {}
@@ -155,42 +169,73 @@ def run_trackb_eval(
     track_a_verdict = "REJECT" if (high_groups and not editable_groups) else "GO"
     print(f"[Track A Diagnosis] verdict={track_a_verdict} high_groups={len(high_groups)} colliding={len(colliding_sigs)} editable={len(editable_groups)}", flush=True)
 
-    # Track B: Fit zero-backprop 2nd-order SQL predicate Ridge sketch strictly on support colliding signatures
-    # Include w=1 singleton statements sharing the exact colliding multi-column filter_cols_sig so PG does not
-    # see a spurious 6000->1 singleton-to-join cliff (Inner Unique inversion), while preserving exact 0.0 Golden isolation.
+    # Track B: Fit zero-backprop 2nd-order SQL predicate Ridge sketch strictly on support colliding signatures.
+    # Separate dedicated unpooled w=1 log1p sketch (so empty/singleton base scans are not pulled up by
+    # multi-table fanout offsets) + pooled w>=2 join sketch, preserving exact 0.0 Golden isolation.
     t_fit = perf_counter()
+    from wsp_card.core.subquery_data import filter_columns_signature, join_subgraph_signature
     colliding_flt_sigs = {flt for _sub, flt in colliding_sigs}
-    sup_target_sigs = set(colliding_sigs)
+    sup_w1_sigs = set()
     sup_sqls = sorted(sup_stmts.keys())
-    sup_queries, sup_base_logs, sup_true_logs = [], [], []
+    sup_w2_queries, sup_w2_base_logs, sup_w2_true_logs = [], [], []
+    sup_w1_queries, sup_w1_base_logs, sup_w1_true_logs = [], [], []
     for s in sup_sqls:
         q = parse_sql(s, stats.schema)
         if sup_stmts[s].width >= 2:
-            sup_queries.append(q)
-            sup_base_logs.append(float(np.log(max(1.0, sup_stmts[s].baseline))))
-            sup_true_logs.append(float(np.log(max(1.0, sup_stmts[s].truth))))
+            sup_w2_queries.append(q)
+            sup_w2_base_logs.append(float(np.log(max(1.0, sup_stmts[s].baseline))))
+            sup_w2_true_logs.append(float(np.log(max(1.0, sup_stmts[s].truth))))
         elif len(q.filters) >= 2:
-            from wsp_card.core.subquery_data import filter_columns_signature, join_subgraph_signature
             fsig = filter_columns_signature(q)
             if fsig in colliding_flt_sigs:
                 ssig = join_subgraph_signature(q, database="tpcds")
-                sup_target_sigs.add((ssig, fsig))
-                sup_queries.append(q)
-                sup_base_logs.append(float(np.log(max(1.0, sup_stmts[s].baseline))))
-                sup_true_logs.append(float(np.log(max(1.0, sup_stmts[s].truth))))
-    sketch_patch = fit_blindspot_sketch(
-        sup_queries,
-        sup_base_logs,
-        sup_true_logs,
+                sup_w1_sigs.add((ssig, fsig))
+                sup_w1_queries.append(q)
+                sup_w1_base_logs.append(float(np.log1p(max(0.0, sup_stmts[s].baseline))))
+                sup_w1_true_logs.append(float(np.log1p(max(0.0, sup_stmts[s].truth))))
+
+    sketch_w2 = fit_blindspot_sketch(
+        sup_w2_queries,
+        sup_w2_base_logs,
+        sup_w2_true_logs,
         database="tpcds",
-        target_signatures=sup_target_sigs if sup_target_sigs else None,
-        config=SketchFitConfig(min_samples=12, min_oof_improvement_ratio=0.05),
+        target_signatures=set(colliding_sigs) if colliding_sigs else None,
+        config=SketchFitConfig(min_samples=12, min_oof_improvement_ratio=0.05, pool_by_filter_signature=True),
+    )
+    sketch_w1 = fit_blindspot_sketch(
+        sup_w1_queries,
+        sup_w1_base_logs,
+        sup_w1_true_logs,
+        database="tpcds",
+        target_signatures=sup_w1_sigs if sup_w1_sigs else None,
+        config=SketchFitConfig(
+            min_samples=12, min_oof_improvement_ratio=0.05,
+            pool_by_filter_signature=False, alphas=(0.01, 0.05, 0.1, 0.3, 1.0, 3.0),
+        ),
     )
     fit_s = round(perf_counter() - t_fit, 3)
-    sketch_bytes = sketch_patch.to_bytes()
-    sketch_path = out_dir / "blindspot_sketch.json"
-    sketch_path.write_bytes(sketch_bytes)
-    print(f"[Track B Sketch] entries={len(sketch_patch.entries)} total_bytes={len(sketch_bytes)} ({len(sketch_bytes)/1024:.2f} KB) fit_s={fit_s}s", flush=True)
+    sketch_w2_bytes = sketch_w2.to_bytes()
+    sketch_w1_bytes = sketch_w1.to_bytes()
+    sketch_bytes = sketch_w2_bytes + sketch_w1_bytes  # combined size accounting
+    (out_dir / "blindspot_sketch_w2.json").write_bytes(sketch_w2_bytes)
+    (out_dir / "blindspot_sketch_w1.json").write_bytes(sketch_w1_bytes)
+    n_entries = len(sketch_w2.entries) + len(sketch_w1.entries)
+    print(f"[Track B Sketch] entries={n_entries} total_bytes={len(sketch_bytes)} ({len(sketch_bytes)/1024:.2f} KB) fit_s={fit_s}s", flush=True)
+
+    def _apply_dual_sketch(base_arr: np.ndarray, queries_list, upper_arr: np.ndarray | None = None):
+        d1, h1 = predict_sketch_log_deltas(queries_list, np.log1p(np.maximum(0.0, base_arr)), sketch_w1, database="tpcds")
+        d2, h2 = predict_sketch_log_deltas(queries_list, np.log(np.maximum(1.0, base_arr)), sketch_w2, database="tpcds")
+        out_arr = np.array(base_arr, copy=True)
+        m1 = d1 != 0.0
+        if m1.any():
+            out_arr[m1] = np.maximum(1.0, np.expm1(np.maximum(0.0, np.log1p(np.maximum(0.0, base_arr[m1])) + d1[m1])))
+        m2 = (~m1) & (d2 != 0.0)
+        if m2.any():
+            out_arr[m2] = np.maximum(1.0, np.exp(np.maximum(0.0, np.log(np.maximum(1.0, base_arr[m2])) + d2[m2])))
+        if upper_arr is not None:
+            touched_m = m1 | m2
+            out_arr[touched_m] = np.minimum(upper_arr[touched_m], out_arr[touched_m])
+        return out_arr, int((m1 | m2).sum())
 
     # Measure Track B inference overhead on ALL holdout statements (w>=1)
     ho_sqls = sorted(ho_stmts.keys())
@@ -198,9 +243,7 @@ def run_trackb_eval(
     ho_base = np.array([ho_stmts[s].baseline for s in ho_sqls], dtype=np.float64)
     ho_upper = np.array([float(ho_stmts[s].upper) for s in ho_sqls], dtype=np.float64)
     t_inf = perf_counter()
-    ho_adj, touched_ho = apply_blindspot_sketch_cards(
-        ho_base, ho_queries, sketch_patch, database="tpcds", upper_bounds=ho_upper
-    )
+    ho_adj, touched_ho = _apply_dual_sketch(ho_base, ho_queries, ho_upper)
     inf_ms_per_q = (perf_counter() - t_inf) * 1000.0 / max(1, len(ho_sqls))
     ho_pred_map = dict(zip(ho_sqls, ho_adj.tolist(), strict=True))
     print(f"[Track B Inference] touched={touched_ho}/{len(ho_sqls)} | overhead={inf_ms_per_q:.4f} ms/subquery", flush=True)
@@ -210,7 +253,7 @@ def run_trackb_eval(
     gd_sqls = sorted(gd_stmts.keys())
     gd_queries = [parse_sql(s, stats.schema) for s in gd_sqls]
     gd_base = np.array([gd_stmts[s].baseline for s in gd_sqls], dtype=np.float64)
-    gd_adj, gd_hits = apply_blindspot_sketch_cards(gd_base, gd_queries, sketch_patch, database="tpcds")
+    gd_adj, gd_hits = _apply_dual_sketch(gd_base, gd_queries, None)
     gd_max_diff = float(np.max(np.abs(gd_adj - gd_base))) if len(gd_base) else 0.0
     assert gd_hits == 0 and gd_max_diff == 0.0, f"Track B perturbed Golden: hits={gd_hits}, max_diff={gd_max_diff}!"
     print(f"[Track B Golden Isolation] verified exact 0.0 max diff across ALL {len(gd_sqls)} TPC-DS Golden statements (w>=1)!", flush=True)
@@ -262,7 +305,7 @@ def run_trackb_eval(
                 }),
                 ("track_ab_sketch", lambda s, b: ho_pred_map.get(s, b), len(sketch_bytes), {
                     "track": "Track A+B (zero-backprop isolated predicate sketch)",
-                    "sketch_entries": len(sketch_patch.entries),
+                    "sketch_entries": n_entries,
                     "sketch_bytes": len(sketch_bytes),
                     "fit_s": fit_s,
                     "inference_overhead_ms_per_subquery": round(inf_ms_per_q, 5),
@@ -271,7 +314,7 @@ def run_trackb_eval(
             ]
             for idx, (arm, pred_fn, pbytes, meta) in enumerate(arms_spec):
                 ho_m, ho_rows, ho_items = _eval_split_with_sql_predictor(
-                    client, ho_stmts, ho_roots, pred_fn, len(ho_roots), cache, record_cache=(idx == 0)
+                    client, ho_stmts, ho_roots, pred_fn, len(ho_roots), cache, record_cache=(idx == 0), schema=stats.schema
                 )
                 vr, vs = ho_m["root"], ho_m["subquery"]
                 results[arm] = {
@@ -297,8 +340,15 @@ def run_trackb_eval(
                     flush=True,
                 )
                 if arm == "track_ab_sketch" and ho_rows.get("root"):
-                    print("[WallClock] Running warmed alternating ABBA EXPLAIN ANALYZE timing for track_ab_sketch...", flush=True)
-                    timing[arm] = f5.run_paired_wallclock_timing(client, ho_items["root"], ho_rows["root"])
+                    print("[WallClock] Running warmed alternating ABBA EXPLAIN (ANALYZE, BUFFERS) timing for track_ab_sketch...", flush=True)
+                    timing[arm] = f5.run_paired_wallclock_timing(
+                        client,
+                        ho_items["root"],
+                        ho_rows["root"],
+                        audit_jsonl_path=out_dir / "abba_per_query_audit.jsonl",
+                        include_unchanged=True,
+                        sketch_overhead_ms=float(inf_ms_per_q * len(ho_stmts)),
+                    )
                     print(f"[WallClock] track_ab_sketch: {json.dumps(timing[arm])}", flush=True)
     finally:
         if started_i:

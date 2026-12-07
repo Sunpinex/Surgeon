@@ -235,7 +235,8 @@ def test_alece_zero_config_end_to_end_pipeline_and_rollback(tmp_path: Path):
         judge_fn=lambda _a, _b: JudgeVerdict(passed=True, summary={"golden_reg": 0}),
         patch_output_path=patch_file,
     )
-    assert res.status == "committed", f"unexpected status={res.status}, diag={res.diagnosis.as_report()}"
+    assert res.status == "VAL_JUDGE_PASSED", f"unexpected status={res.status}, diag={res.diagnosis.as_report()}"
+    assert res.is_formally_verified is True
     assert patch_file.exists() and 0 < int(res.patch_bytes or 0) < 500_000
     assert load_lowrank_patch(patch_file)
 
@@ -385,7 +386,22 @@ def test_arbitrary_custom_adapter_works_with_zero_pipeline_changes():
             diagnostic=DiagnosticConfig(min_linear_recovery=0.10, max_clean_anchor_drift=0.50),
         ),
     )
-    assert res.status == "committed" and bool(res.deltas)
+    assert res.status == "LOCAL_PATCH_READY" and not res.is_formally_verified and bool(res.deltas)
+    # Explicit holdout judge scope transitions to HOLDOUT_VERIFIED
+    adapter.rollback()
+    res_ho = run_wsp_card_pipeline(
+        adapter,
+        rows,
+        gd_ex,
+        [1.0] * len(gd_ex),
+        config=WSPCardPipelineConfig(
+            stage_configs=None,
+            diagnostic=DiagnosticConfig(min_linear_recovery=0.10, max_clean_anchor_drift=0.50),
+        ),
+        judge_fn=lambda _a, _b: JudgeVerdict(passed=True, scope="holdout"),
+        judge_scope="holdout",
+    )
+    assert res_ho.status == "HOLDOUT_VERIFIED" and res_ho.is_formally_verified is True
 
 
 def test_surgery_sandbox_works_model_agnostically_on_alece():

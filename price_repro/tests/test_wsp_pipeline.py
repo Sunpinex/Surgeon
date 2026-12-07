@@ -227,8 +227,20 @@ def test_default_stage_presets_match_locked_recipes():
 
     mscn_stages = default_mscn_stages()
     assert [s.layer for s in mscn_stages] == ["hidden_layer", "output"]
-    assert mscn_stages[0].rank == 8 and mscn_stages[0].lam_rel == 1e-3 and mscn_stages[0].mu_rel == 0.15
-    assert mscn_stages[1].rank == 1 and mscn_stages[1].lam_rel == 1e-3 and mscn_stages[1].mu_rel == 0.10
+    assert (
+        mscn_stages[0].rank == 16
+        and mscn_stages[0].lam_rel == 1e-4
+        and mscn_stages[0].mu_rel == 0.010
+        and mscn_stages[0].deadzone_threshold == 0.5
+        and mscn_stages[0].depth_matched_c0 is False
+    )
+    assert (
+        mscn_stages[1].rank == 1
+        and mscn_stages[1].lam_rel == 1e-4
+        and mscn_stages[1].mu_rel == 0.010
+        and mscn_stages[1].deadzone_threshold == 0.5
+        and mscn_stages[1].depth_matched_c0 is False
+    )
 
 
 def test_pipeline_refuses_collision_blindspot_with_untouched_weights():
@@ -303,7 +315,8 @@ def test_pipeline_commits_compact_patch_improves_target_and_preserves_golden(tmp
         patch_output_path=patch_file,
     )
 
-    assert res.status == "committed"
+    assert res.status == "VAL_JUDGE_PASSED"
+    assert res.is_formally_verified is True
     assert res.diagnosis.approved
     assert "under_est_join4plus" in res.diagnosis.approved_clusters
     assert 0 < res.patch_bytes < 500_000
@@ -397,7 +410,8 @@ def test_pipeline_excludes_blindspot_cluster_when_another_cluster_is_approved():
         ),
     )
     res = run_wsp_card_pipeline(adapter, rows, golden_x, golden_occ, cfg)
-    assert res.status == "committed"
+    assert res.status == "LOCAL_PATCH_READY"
+    assert res.is_formally_verified is False
 
 
 def test_pipeline_runs_end_to_end_on_native_mscn_adapter():
@@ -489,7 +503,8 @@ def test_pipeline_runs_end_to_end_on_native_mscn_adapter():
 
     # Automatically selects default_mscn_stages() without explicit stage_configs
     res = run_wsp_card_pipeline(adapter, rows, golden_ex, [1] * len(golden_ex))
-    assert res.status == "committed"
+    assert res.status == "LOCAL_PATCH_READY"
+    assert res.is_formally_verified is False
     assert set(res.deltas.keys()) == {"hidden_layer", "output"}
     assert 0 < res.patch_bytes < 500_000
 

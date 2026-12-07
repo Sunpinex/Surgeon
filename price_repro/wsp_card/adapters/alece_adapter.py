@@ -1,16 +1,25 @@
-"""PyTorch ALECE (PVLDB 2023) model and forward-only ``BaseCardAdapter``.
+"""ALECE-PyTorch (PVLDB 2023) model and forward-only ``BaseCardAdapter``.
 
-Architecture faithfully follows ALECE (Li et al., PVLDB 2023):
-  1. ``DataEncoder``: multi-head Self-Attention + FFN over database attribute states D,
-     capturing implicit cross-attribute distributions and correlations into Z.
-  2. ``QueryAnalyzer``: multi-head Cross-Attention (Q = query representation, K/V = Z)
-     + FFN bridging SPJ query predicates/joins with encoded database states.
-  3. High-dimensional ``regressor`` MLP (512 -> 256 -> 1) outputting log1p(cardinality)
-     with exact linear readout (no 3-D fusion bottleneck or sigmoid ceiling).
+Architecture & Fidelity Notes vs Official TensorFlow 2.10 ``pfl-cs/ALECE``:
+  - Preserved core architecture:
+      1. ``DataEncoder``: multi-head Self-Attention + FFN over database attribute states D,
+         capturing implicit cross-attribute distributions and correlations into Z.
+      2. ``QueryAnalyzer``: multi-head Cross-Attention (Q = query representation, K/V = Z)
+         + FFN bridging SPJ query predicates/joins with encoded database states.
+      3. High-dimensional ``regressor`` MLP (512 -> 256 -> 1) predicting log1p(cardinality)
+         with exact linear readout (no 3-D fusion bottleneck or sigmoid ceiling).
+  - Transparent implementation differences (hence formally named ``ALECE-PyTorch``):
+      1. Implemented natively in PyTorch (instead of official TF 2.10) to share the same
+         ``@torch.no_grad()`` runtime, GPU memory space, and ``BaseCardAdapter`` protocol.
+      2. Database state matrix ``D`` uses ``DatabaseStats`` 1-D histograms/MCV/table-scale
+         summaries rather than official TF online incremental bucket histograms; query input
+         adds a residual ``query_skip_proj`` branch alongside ``QueryAnalyzer`` cross-attention.
+      3. Trained strictly on disjoint TPC-DS ``support``/training queries with verified
+         baseline accuracy (TPC-DS val/holdout ``sqQ99=3.86``, ``rtQ99=11.13``, ``PE99=1.914``).
 
 ``ALECEAdapter`` implements the model-agnostic ``BaseCardAdapter`` protocol so the
 converged ``wsp_card`` diagnosis and zero-backprop soft-nullspace surgery pipeline
-runs on ALECE without a single model-specific branch in the core engine.
+runs on ``ALECE-PyTorch`` without a single model-specific branch in the core engine.
 """
 from __future__ import annotations
 

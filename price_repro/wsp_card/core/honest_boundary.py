@@ -17,7 +17,8 @@ from .subquery_data import SubQueryRecord
 _RECOMMENDATIONS = {
     "INPUT_FEATURE_BLINDSPOT": "检查冲突列的联合分布，并考虑多列统计或联合特征。",
     "NONLINEAR_COUPLING_BOTTLENECK": "输入特征包含可预测信息，但候选线性层存在高阶非线性耦合或正常锚点漂移，保留原有权重并考虑前置高维层或结构化特征。",
-    "INSUFFICIENT_PROBE_SIGNAL": "折外树探针未达到明确恢复水平，补充独立样本或复核输入特征覆盖后再决策。",
+    "INSUFFICIENT_PROBE_SIGNAL": "折外探针未达到明确恢复水平，补充独立样本或复核输入特征覆盖后再决策。",
+    "INSUFFICIENT_DATA": "布局内独立父查询数不足最小统计门槛（默认 30），暂不强制路由，需先补充独立观测样本。",
     "EMPTY_CLUSTER": "指定有支持集证据的子簇。",
     "CLUSTER_NOT_HIGH_ERROR": "以高误差样本为目标，保留准确样本作为对照。",
     "NO_CLEAN_CONTROLS": "补充真实基数相近且预测准确的支持集对照。",
@@ -782,3 +783,330 @@ def diagnose_cluster_v2(
         restore_shared_shift=restore_shared_shift,
         allow_intermediate_probe=allow_intermediate_probe,
     )
+
+
+def _quantile_normalize_active(features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Remove zero-variance dimensions and quantile-normalize active 1-D columns into [0, 1]."""
+    mat = np.asarray(features, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape[0] == 0:
+        return np.zeros((mat.shape[0] if mat.ndim == 2 else 0, 0), dtype=np.float64), np.zeros(0, dtype=bool)
+    spans = mat.max(axis=0) - mat.min(axis=0)
+    active = spans >= 1e-9
+    if not active.any():
+        return np.zeros((mat.shape[0], 0), dtype=np.float64), active
+    act_mat = mat[:, active]
+    n, d = act_mat.shape
+    out = np.empty((n, d), dtype=np.float64)
+    denom = float(max(1, n - 1))
+    for j in range(d):
+        col = act_mat[:, j]
+        order = np.argsort(col, kind="mergesort")
+        ranks = np.empty(n, dtype=np.float64)
+        # Assign average rank to ties so identical literals receive identical quantile coordinates
+        sorted_col = col[order]
+        start = 0
+        while start < n:
+            end = start + 1
+            while end < n and sorted_col[end] == sorted_col[start]:
+                end += 1
+            avg_rank = 0.5 * (start + end - 1) / denom
+            ranks[order[start:end]] = avg_rank
+            start = end
+        out[:, j] = ranks
+    return out, active
+
+
+@torch.no_grad()
+def evaluate_nonparametric_1d_probe(
+    features: np.ndarray,
+    true_log_cards: np.ndarray,
+    base_log_preds: np.ndarray,
+    parent_ids: Sequence[str],
+    *,
+    min_independent_parents: int = 30,
+    go_threshold: float = 0.45,
+    reject_threshold: float = 0.25,
+    max_abs_err: float = 1.0,
+    k_neighbors: int | None = None,
+    ridge_alphas: Sequence[float] = (1e-2, 1e-1, 1.0, 10.0),
+) -> dict:
+    """Pure zero-gradient Leave-One-Parent-Out nonparametric 1-D predictability probe (Gate 1).
+
+    Replaces gradient/tree probes with exact nonparametric local kernel / adaptive k-NN
+    regression (plus closed-form active-feature ridge regression) on quantile-normalized
+    active 1-D coordinates, strictly excluding all sibling subqueries sharing a parent ID.
+    """
+    feat_arr = np.asarray(features, dtype=np.float64)
+    y_true = np.asarray(true_log_cards, dtype=np.float64)
+    y_base = np.asarray(base_log_preds, dtype=np.float64)
+    parents = np.asarray([str(p) for p in parent_ids], dtype=object)
+    n = len(y_true)
+    if feat_arr.ndim != 2 or feat_arr.shape[0] != n or len(y_base) != n or len(parents) != n:
+        raise ValueError("features, true_log_cards, base_log_preds, and parent_ids must align")
+
+    uniq_parents = sorted(set(parents.tolist()))
+    n_parents = len(uniq_parents)
+    base_mae_med = float(np.median(np.abs(y_base - y_true))) if n > 0 else 0.0
+
+    if n_parents < int(min_independent_parents):
+        return {
+            "status": "INSUFFICIENT_DATA",
+            "reason_code": "INSUFFICIENT_DATA",
+            "n_samples": int(n),
+            "n_independent_parents": int(n_parents),
+            "min_independent_parents": int(min_independent_parents),
+            "active_dim_count": 0,
+            "e_base": base_mae_med,
+            "e_1d": None,
+            "R_1D": None,
+            "best_estimator": None,
+            "uses_backprop": False,
+        }
+
+    q_feat, active = _quantile_normalize_active(feat_arr)
+    d_act = int(q_feat.shape[1])
+    if d_act == 0:
+        # Every 1-D coordinate is constant across >=30 independent parents: optimal 1-D predictor is median
+        loo_const = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            mask = parents != parents[i]
+            loo_const[i] = float(np.median(y_true[mask])) if mask.any() else float(np.median(y_true))
+        e_1d = float(np.median(np.abs(loo_const - y_true)))
+        r_1d = float(1.0 - e_1d / max(1e-9, base_mae_med))
+        status = "INPUT_FEATURE_BLINDSPOT" if r_1d <= reject_threshold else ("IDENTIFIABLE" if (r_1d >= go_threshold and e_1d <= max_abs_err) else "BORDERLINE")
+        return {
+            "status": status,
+            "reason_code": "INPUT_FEATURE_BLINDSPOT" if status == "INPUT_FEATURE_BLINDSPOT" else status,
+            "n_samples": int(n),
+            "n_independent_parents": int(n_parents),
+            "min_independent_parents": int(min_independent_parents),
+            "active_dim_count": 0,
+            "e_base": base_mae_med,
+            "e_1d": e_1d,
+            "R_1D": r_1d,
+            "best_estimator": "constant_zero_active_dims",
+            "uses_backprop": False,
+        }
+
+    # 1. Leave-One-Parent-Out adaptive k-NN + Gaussian Nadaraya-Watson kernel regression
+    # Compute normalized RMS distance via BLAS (||a-b||^2 = ||a||^2 + ||b||^2 - 2 a b^T)
+    # avoiding O(n^2 * d) 3D broadcast memory blowup on large pools.
+    sq_norm = np.sum(q_feat * q_feat, axis=1, keepdims=True)
+    sq_dists = np.maximum(0.0, sq_norm + sq_norm.T - 2.0 * (q_feat @ q_feat.T))
+    dists = np.sqrt(sq_dists / float(d_act))  # normalized RMS distance in [0, 1]
+    same_parent = parents[:, None] == parents[None, :]
+    dists_masked = np.where(same_parent, np.inf, dists)
+
+    k = int(k_neighbors) if k_neighbors is not None else max(5, min(15, int(round(math.sqrt(n)))))
+    nw_pred = np.empty(n, dtype=np.float64)
+    knn_pred = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        row_d = dists_masked[i]
+        finite_cnt = int(np.isfinite(row_d).sum())
+        if finite_cnt == 0:
+            nw_pred[i] = float(np.median(y_true))
+            knn_pred[i] = nw_pred[i]
+            continue
+        k_eff = min(k, finite_cnt)
+        part_idx = np.argpartition(row_d, k_eff - 1)[:k_eff]
+        d_k = row_d[part_idx]
+        y_k = y_true[part_idx]
+        knn_pred[i] = float(np.mean(y_k))
+        # Adaptive Gaussian kernel bandwidth = max(median neighbor distance, 0.05)
+        bw = max(0.05, float(np.median(d_k)))
+        w = np.exp(-0.5 * (d_k / bw) ** 2)
+        w_sum = float(w.sum())
+        nw_pred[i] = float(np.dot(w, y_k) / w_sum) if w_sum > 1e-12 else knn_pred[i]
+
+    e_nw = float(np.median(np.abs(nw_pred - y_true)))
+    e_knn = float(np.median(np.abs(knn_pred - y_true)))
+
+    # 2. Auxiliary Leave-One-Parent-Group-Out closed-form Ridge on active quantile features
+    # Group parents into 5 deterministic folds for O(d^3) closed-form OOF ridge
+    n_folds = min(5, n_parents)
+    parent_to_fold = {p: idx % n_folds for idx, p in enumerate(uniq_parents)}
+    folds = np.asarray([parent_to_fold[p] for p in parents], dtype=np.int64)
+    x_aug = np.hstack([np.ones((n, 1), dtype=np.float64), q_feat])
+    d_aug = x_aug.shape[1]
+    best_ridge_e = math.inf
+    for alpha in ridge_alphas:
+        pred_r = np.empty(n, dtype=np.float64)
+        reg = np.eye(d_aug, dtype=np.float64) * float(alpha)
+        reg[0, 0] = min(1e-4, float(alpha))
+        for f in range(n_folds):
+            tr = folds != f
+            va = folds == f
+            if not tr.any() or not va.any():
+                continue
+            w_r = np.linalg.solve(x_aug[tr].T @ x_aug[tr] + reg, x_aug[tr].T @ y_true[tr])
+            pred_r[va] = x_aug[va] @ w_r
+        err_r = float(np.median(np.abs(pred_r - y_true)))
+        if err_r < best_ridge_e:
+            best_ridge_e = err_r
+
+    est_scores = {
+        "nadaraya_watson_lopo": e_nw,
+        "adaptive_knn_lopo": e_knn,
+        "closed_form_ridge_lopo": best_ridge_e,
+    }
+    best_est = min(est_scores, key=lambda name: est_scores[name])
+    e_1d = float(est_scores[best_est])
+    r_1d = float(1.0 - e_1d / max(1e-9, base_mae_med))
+
+    if r_1d <= reject_threshold:
+        status = "INPUT_FEATURE_BLINDSPOT"
+        reason = "INPUT_FEATURE_BLINDSPOT"
+    elif r_1d >= go_threshold and e_1d <= max_abs_err:
+        status = "IDENTIFIABLE"
+        reason = "INPUT_IDENTIFIABLE"
+    else:
+        status = "BORDERLINE"
+        reason = "INSUFFICIENT_PROBE_SIGNAL"
+
+    return {
+        "status": status,
+        "reason_code": reason,
+        "n_samples": int(n),
+        "n_independent_parents": int(n_parents),
+        "min_independent_parents": int(min_independent_parents),
+        "active_dim_count": int(d_act),
+        "e_base": base_mae_med,
+        "e_1d": e_1d,
+        "R_1D": r_1d,
+        "best_estimator": best_est,
+        "estimator_median_abs_errors": est_scores,
+        "uses_backprop": False,
+    }
+
+
+@torch.no_grad()
+def evaluate_tristate_dual_witness(
+    features: np.ndarray,
+    true_cards: np.ndarray,
+    parent_ids: Sequence[str],
+    *,
+    radius: float = 0.05,
+    conflict_log_gap: float = 2.0,
+    min_card_floor: float = 10.0,
+    min_clean_neighbors: int = 2,
+) -> dict:
+    """Tri-state active-dimension dual witness eliminating sparse-pool false zeros.
+
+    Uses ``|ln(max(y1, 10)) - ln(max(y2, 10))| > 2.0`` to filter tiny-cardinality noise
+    and separates every sample strictly into ``COLLIDING``, ``VERIFIED_CLEAN`` (>=2
+    cross-source neighbors within ``radius`` without conflict), or ``LOW_COVERAGE``.
+    """
+    feat_arr = np.asarray(features, dtype=np.float64)
+    cards = np.asarray(true_cards, dtype=np.float64)
+    parents = np.asarray([str(p) for p in parent_ids], dtype=object)
+    n = len(cards)
+    if feat_arr.ndim != 2 or feat_arr.shape[0] != n or len(parents) != n:
+        raise ValueError("features, true_cards, and parent_ids must align")
+    if n == 0:
+        return {
+            "state": "LOW_COVERAGE",
+            "n": 0,
+            "colliding_count": 0,
+            "verified_clean_count": 0,
+            "low_coverage_count": 0,
+            "colliding_frac": 0.0,
+            "verified_clean_frac": 0.0,
+            "low_coverage_frac": 1.0,
+            "per_sample_states": [],
+        }
+
+    floored_logs = np.log(np.maximum(float(min_card_floor), np.maximum(0.0, cards)))
+    spans = feat_arr.max(axis=0) - feat_arr.min(axis=0)
+    active = spans >= 1e-6
+    d_act = int(active.sum())
+    normed = (
+        (feat_arr[:, active] - feat_arr[:, active].min(axis=0)) / spans[active]
+        if d_act > 0 else None
+    )
+
+    states: list[str] = []
+    colliding = 0
+    verified_clean = 0
+    low_cov = 0
+    # Chunked row evaluation avoids O(n^2 * d) memory allocation on large pools
+    chunk = 256
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        if normed is not None:
+            l1_blk = np.abs(normed[start:end, None, :] - normed[None, :, :]).mean(axis=2)
+        else:
+            l1_blk = np.zeros((end - start, n), dtype=np.float64)
+        same_blk = parents[start:end, None] == parents[None, :]
+        within_blk = (l1_blk < float(radius)) & (~same_blk)
+        gap_blk = np.abs(floored_logs[start:end, None] - floored_logs[None, :]) > float(conflict_log_gap)
+        has_conflict = (within_blk & gap_blk).any(axis=1)
+        nbr_counts = within_blk.sum(axis=1)
+        for j in range(end - start):
+            if has_conflict[j]:
+                states.append("COLLIDING")
+                colliding += 1
+            elif int(nbr_counts[j]) >= int(min_clean_neighbors):
+                states.append("VERIFIED_CLEAN")
+                verified_clean += 1
+            else:
+                states.append("LOW_COVERAGE")
+                low_cov += 1
+
+    col_frac = colliding / n
+    clean_frac = verified_clean / n
+    low_frac = low_cov / n
+    if col_frac > 0.25:
+        overall = "COLLIDING"
+    elif clean_frac >= 0.30:
+        overall = "VERIFIED_CLEAN"
+    else:
+        overall = "LOW_COVERAGE"
+
+    return {
+        "state": overall,
+        "n": int(n),
+        "active_dim_count": int(active.sum()),
+        "colliding_count": int(colliding),
+        "verified_clean_count": int(verified_clean),
+        "low_coverage_count": int(low_cov),
+        "colliding_frac": float(col_frac),
+        "verified_clean_frac": float(clean_frac),
+        "low_coverage_frac": float(low_frac),
+        "per_sample_states": states,
+    }
+
+
+def extract_common_mode_stripped_directions(
+    bad_activations: np.ndarray,
+    clean_activations: np.ndarray,
+    *,
+    max_rank: int = 5,
+) -> dict:
+    """Strip the normal-set common-mode mean before SVD when extracting anomaly directions.
+
+    Addresses representation collapse (e.g., PRICE ``blocks.4/5`` where raw top-5 energy
+    is 0.999+ due to a shared mean offset) without centering the protection covariance ``C_0``.
+    """
+    bad = np.asarray(bad_activations, dtype=np.float64)
+    clean = np.asarray(clean_activations, dtype=np.float64)
+    if bad.ndim != 2 or clean.ndim != 2 or bad.shape[1] != clean.shape[1]:
+        raise ValueError("bad_activations and clean_activations must be 2D matrices of matching width")
+    if bad.shape[0] == 0:
+        return {"effective_rank": 0, "E5": 0.0, "E10": 0.0, "directions": np.zeros((bad.shape[1], 0))}
+    common_mean = clean.mean(axis=0, keepdims=True) if clean.shape[0] > 0 else bad.mean(axis=0, keepdims=True)
+    stripped = bad - common_mean
+    scale = float(np.max(np.abs(stripped)))
+    if scale <= 1e-12:
+        return {"effective_rank": 0, "E5": 0.0, "E10": 0.0, "directions": np.zeros((bad.shape[1], 0))}
+    _, s, vh = np.linalg.svd(stripped / scale, full_matrices=False)
+    energy = np.square(s)
+    total = float(energy.sum())
+    tol = float(s[0]) * max(stripped.shape) * float(np.finfo(np.float64).eps)
+    eff_rank = int(np.count_nonzero(s > tol))
+    k = min(int(max_rank), eff_rank, vh.shape[0])
+    return {
+        "effective_rank": eff_rank,
+        "E5": float(energy[:5].sum() / total) if total > 0 else 0.0,
+        "E10": float(energy[:10].sum() / total) if total > 0 else 0.0,
+        "directions": vh[:k].T.copy(),
+    }

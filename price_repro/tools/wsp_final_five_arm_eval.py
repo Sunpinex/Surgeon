@@ -124,14 +124,17 @@ def fit_adamw_baseline(
 def eval_holdout_with_rows(client, stmts, roots, ex_map, role: str, predictor, quota: int, cache, record_cache: bool):
     preds = {}
     if predictor is not None:
-        keys = sorted(ex_map)
-        for s in range(0, len(keys), 128):
-            batch = keys[s : s + 128]
-            vals = predictor([ex_map[k] for k in batch])
-            preds.update(zip(batch, map(float, vals), strict=True))
+        if isinstance(predictor, dict):
+            preds = dict(predictor)
+        else:
+            keys = sorted(ex_map)
+            for s in range(0, len(keys), 128):
+                batch = keys[s : s + 128]
+                vals = predictor([ex_map[k] for k in batch])
+                preds.update(zip(batch, map(float, vals), strict=True))
 
     by_kind = {"root": []}
-    if role == "holdout_test":
+    if role in ("holdout_test", "val_judge"):
         by_kind["subquery"] = []
     for _ord, uid, root_sql, child_sql, desc, child_desc in roots:
         for kind, sql, raw in [("root", root_sql, desc), ("subquery", child_sql, child_desc)]:
@@ -177,85 +180,55 @@ def eval_holdout_with_rows(client, stmts, roots, ex_map, role: str, predictor, q
     return metrics, golden_q, raw_rows_by_kind, items_by_kind
 
 
-def run_paired_wallclock_timing(client, items: list[AuditItem], rows: list[dict], *, timeout_ms: int = 10000) -> dict:
-    """Measure paired real SQL execution latency (ms) via EXPLAIN (ANALYZE, FORMAT JSON)
-    with native PilotClient CARD_PUSH_ANCHOR using warmed alternating ABBA order."""
-    from cardest_doctor.framework.pilot_client import _comment
-
-    item_by_uid = {i.uid: i for i in items}
-    changed_rows = [r for r in rows if r["plan_changed"]]
-    if not changed_rows:
-        return {"timed_queries": 0, "plan_changed_queries": 0}
-
-    def _build_card_sql(sql: str, cards: dict[str, float]) -> str:
-        payload = {"subquery": list(cards.keys()), "card": [max(1.0, float(v)) for v in cards.values()]}
-        cmd = _comment("CARD_PUSH_ANCHOR", payload)
-        return f"{cmd} EXPLAIN (ANALYZE, FORMAT JSON) {sql}"
-
-    def _exec_ms(injected_sql: str) -> float | None:
-        try:
-            client.cursor.execute("SAVEPOINT timing_sp")
-            client.cursor.execute(injected_sql)
-            plan_json = client.cursor.fetchone()[0]
-            client.cursor.execute("RELEASE SAVEPOINT timing_sp")
-            if isinstance(plan_json, str):
-                plan_json = json.loads(plan_json)
-            return float(plan_json[0]["Execution Time"])
-        except Exception:
-            client.cursor.execute("ROLLBACK TO SAVEPOINT timing_sp")
-            client.cursor.execute("RELEASE SAVEPOINT timing_sp")
-            return None
-
-    client.cursor.execute("SELECT set_config('statement_timeout', %s, true)", (str(timeout_ms),))
-    per_query = []
-    skipped = 0
-    for idx, row in enumerate(changed_rows):
-        item = item_by_uid[row["uid"]]
-        sql_base = _build_card_sql(item.sql, item.baseline)
-        sql_cand = _build_card_sql(item.sql, item.candidate)
-        # Warm-up 1 pass (discarded)
-        if _exec_ms(sql_base) is None or _exec_ms(sql_cand) is None:
-            skipped += 1
-            continue
-        # Paired alternating ABBA timing to cancel OS/PG buffer drift
-        order = ("base", "cand", "cand", "base") if idx % 2 == 0 else ("cand", "base", "base", "cand")
-        b_times, c_times = [], []
-        ok = True
-        for arm in order:
-            t_ms = _exec_ms(sql_base if arm == "base" else sql_cand)
-            if t_ms is None:
-                ok = False
-                break
-            (b_times if arm == "base" else c_times).append(t_ms)
-        if not ok:
-            skipped += 1
-            continue
-        b_med = float(np.median(b_times))
-        c_med = float(np.median(c_times))
-        per_query.append({
-            "uid": item.uid,
-            "baseline_ms": b_med,
-            "candidate_ms": c_med,
-            "speedup_ratio": b_med / max(1e-6, c_med),
-            "delta_ms": c_med - b_med,
-            "baseline_cost": float(row["true_costs"]["baseline"]),
-            "candidate_cost": float(row["true_costs"]["candidate"]),
-        })
-    client.cursor.execute("SELECT set_config('statement_timeout', '120000', true)")
-    if not per_query:
-        return {"timed_queries": 0, "plan_changed_queries": len(changed_rows), "skipped": skipped}
-
-    b_arr = np.array([q["baseline_ms"] for q in per_query], dtype=np.float64)
-    c_arr = np.array([q["candidate_ms"] for q in per_query], dtype=np.float64)
-    ratios = c_arr / np.maximum(1e-6, b_arr)
+def _plan_topology_signature(node: dict) -> dict:
+    """Extract deterministic physical plan topology (operators, relations, join/index types)."""
     return {
-        "plan_changed_queries": len(changed_rows),
-        "timed_queries": len(per_query),
-        "skipped": skipped,
-        "protocol": "warmed alternating ABBA EXPLAIN ANALYZE Execution Time (ms) with CARD_PUSH_ANCHOR",
-        "baseline_total_ms": float(np.sum(b_arr)),
-        "candidate_total_ms": float(np.sum(c_arr)),
-        "total_latency_change_pct": float((np.sum(c_arr) / np.sum(b_arr) - 1.0) * 100.0),
+        "node": node.get("Node Type"),
+        "join": node.get("Join Type"),
+        "rel": node.get("Relation Name"),
+        "alias": node.get("Alias"),
+        "idx": node.get("Index Name"),
+        "strat": node.get("Strategy"),
+        "plans": [_plan_topology_signature(ch) for ch in node.get("Plans") or ()],
+    }
+
+
+def _collect_join_ops(node: dict, out: list[str]) -> None:
+    ntype = str(node.get("Node Type") or "")
+    if ntype in ("Nested Loop", "Hash Join", "Merge Join"):
+        out.append(ntype)
+    for ch in node.get("Plans") or ():
+        _collect_join_ops(ch, out)
+
+
+def _summarize_bucket(records: list[dict]) -> dict:
+    if not records:
+        return {
+            "count": 0,
+            "baseline_exec_ms": 0.0,
+            "candidate_exec_ms": 0.0,
+            "exec_change_pct": 0.0,
+            "baseline_plan_ms": 0.0,
+            "candidate_plan_ms": 0.0,
+            "geom_mean_latency_ratio": 1.0,
+            "faster_gt_5pct_count": 0,
+            "slower_gt_5pct_count": 0,
+            "net_faster_gt_5pct": 0,
+        }
+    b_arr = np.array([q["baseline_ms"] for q in records], dtype=np.float64)
+    c_arr = np.array([q["candidate_ms"] for q in records], dtype=np.float64)
+    bp_arr = np.array([q["baseline_plan_ms"] for q in records], dtype=np.float64)
+    cp_arr = np.array([q["candidate_plan_ms"] for q in records], dtype=np.float64)
+    ratios = c_arr / np.maximum(1e-6, b_arr)
+    b_sum = float(np.sum(b_arr))
+    c_sum = float(np.sum(c_arr))
+    return {
+        "count": len(records),
+        "baseline_exec_ms": b_sum,
+        "candidate_exec_ms": c_sum,
+        "exec_change_pct": float((c_sum / max(1e-9, b_sum) - 1.0) * 100.0),
+        "baseline_plan_ms": float(np.sum(bp_arr)),
+        "candidate_plan_ms": float(np.sum(cp_arr)),
         "baseline_p50_ms": float(np.percentile(b_arr, 50)),
         "candidate_p50_ms": float(np.percentile(c_arr, 50)),
         "baseline_p95_ms": float(np.percentile(b_arr, 95)),
@@ -264,6 +237,290 @@ def run_paired_wallclock_timing(client, items: list[AuditItem], rows: list[dict]
         "faster_gt_5pct_count": int(np.sum(ratios < 1.0 / 1.05)),
         "slower_gt_5pct_count": int(np.sum(ratios > 1.05)),
         "net_faster_gt_5pct": int(np.sum(ratios < 1.0 / 1.05) - np.sum(ratios > 1.05)),
+    }
+
+
+def run_paired_wallclock_timing(
+    client,
+    items: list[AuditItem],
+    rows: list[dict],
+    *,
+    timeout_ms: int = 10000,
+    audit_jsonl_path: str | Path | None = None,
+    include_unchanged: bool = False,
+    base_inference_ms: float = 0.0,
+    cand_inference_ms: float = 0.0,
+    sketch_overhead_ms: float = 0.0,
+) -> dict:
+    """Measure paired real SQL execution latency (ms) via EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+    with native PilotClient CARD_PUSH_ANCHOR using warmed alternating ABBA order.
+
+    Writes per-query audit records (4-round Execution/Planning Time, physical plan hash,
+    join operators, Shared Hit/Read Blocks, cost bucket, skip error codes) to
+    ``audit_jsonl_path`` when provided, and reports the mandatory three-column breakdown:
+      1. ``full_workload_e2e`` (execution + planning + model inference + sketch overhead)
+      2. ``significant_cost_drop_gt_5pct`` (optimizer cost ratio < 1 / 1.05)
+      3. ``near_tie_jitter_pm_5pct`` (plan changed with cost ratio within +/- 5%)
+    """
+    from cardest_doctor.framework.pilot_client import _comment
+
+    item_by_uid = {i.uid: i for i in items}
+    changed_rows = [r for r in rows if r["plan_changed"]]
+    target_rows = list(rows) if include_unchanged else changed_rows
+    if not target_rows:
+        return {
+            "timed_queries": 0,
+            "plan_changed_queries": len(changed_rows),
+            "total_workload_queries": len(rows),
+            "include_unchanged": bool(include_unchanged),
+            "skipped": 0,
+            "skip_reasons": {},
+            "three_column_breakdown": {
+                "full_workload_e2e": {
+                    "count": 0,
+                    "base_e2e_ms": float(base_inference_ms),
+                    "cand_e2e_ms": float(cand_inference_ms + sketch_overhead_ms),
+                    "e2e_change_pct": 0.0,
+                    "base_inference_ms": float(base_inference_ms),
+                    "cand_inference_ms": float(cand_inference_ms),
+                    "sketch_overhead_ms": float(sketch_overhead_ms),
+                },
+                "significant_cost_drop_gt_5pct": _summarize_bucket([]),
+                "near_tie_jitter_pm_5pct": _summarize_bucket([]),
+                "cost_rise_gt_5pct": _summarize_bucket([]),
+            },
+        }
+
+    def _build_card_sql(sql: str, cards: dict[str, float]) -> str:
+        payload = {"subquery": list(cards.keys()), "card": [max(1.0, float(v)) for v in cards.values()]}
+        cmd = _comment("CARD_PUSH_ANCHOR", payload)
+        return f"{cmd} EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"
+
+    def _exec_profile(injected_sql: str) -> tuple[dict | None, str | None]:
+        try:
+            client.cursor.execute("SAVEPOINT timing_sp")
+            client.cursor.execute(injected_sql)
+            plan_json = client.cursor.fetchone()[0]
+            client.cursor.execute("RELEASE SAVEPOINT timing_sp")
+            if isinstance(plan_json, str):
+                plan_json = json.loads(plan_json)
+            root_doc = plan_json[0]
+            plan_node = root_doc.get("Plan") or {}
+            topo = json.dumps(_plan_topology_signature(plan_node), sort_keys=True, separators=(",", ":"))
+            plan_hash = sha256(topo.encode("utf-8")).hexdigest()[:16]
+            join_ops: list[str] = []
+            _collect_join_ops(plan_node, join_ops)
+            return {
+                "exec_ms": float(root_doc["Execution Time"]),
+                "plan_ms": float(root_doc.get("Planning Time", 0.0)),
+                "plan_hash": plan_hash,
+                "join_ops": join_ops,
+                "shared_hit_blocks": int(plan_node.get("Shared Hit Blocks", 0)),
+                "shared_read_blocks": int(plan_node.get("Shared Read Blocks", 0)),
+            }, None
+        except Exception as exc:
+            try:
+                client.cursor.execute("ROLLBACK TO SAVEPOINT timing_sp")
+                client.cursor.execute("RELEASE SAVEPOINT timing_sp")
+            except Exception:
+                pass
+            msg = str(exc).strip().replace("\n", " ")
+            code = "statement_timeout" if "timeout" in msg.lower() or "canceling statement" in msg.lower() else f"pg_error:{type(exc).__name__}"
+            return None, f"{code}:{msg[:160]}"
+
+    def _classify_bucket(plan_changed: bool, cost_ratio: float) -> str:
+        if not plan_changed:
+            return "unchanged"
+        if cost_ratio < 1.0 / 1.05:
+            return "cost_drop_gt_5pct"
+        if cost_ratio > 1.05:
+            return "cost_rise_gt_5pct"
+        return "near_tie_pm_5pct"
+
+    client.cursor.execute("SELECT set_config('statement_timeout', %s, true)", (str(timeout_ms),))
+    per_query: list[dict] = []
+    audit_records: list[dict] = []
+    skip_reasons: dict[str, int] = {}
+    skipped = 0
+
+    for idx, row in enumerate(target_rows):
+        item = item_by_uid[row["uid"]]
+        b_cost = float(row["true_costs"]["baseline"])
+        c_cost = float(row["true_costs"]["candidate"])
+        cost_ratio = c_cost / max(1e-12, b_cost)
+        plan_changed = bool(row["plan_changed"])
+        bucket = _classify_bucket(plan_changed, cost_ratio)
+        sql_base = _build_card_sql(item.sql, item.baseline)
+        sql_cand = _build_card_sql(item.sql, item.candidate)
+
+        # Warm-up 1 pass (discarded); record exact skip reason if either arm fails/times out
+        w_base, err_wb = _exec_profile(sql_base)
+        if w_base is None:
+            skipped += 1
+            reason_tag = f"warmup_base:{(err_wb or 'unknown').split(':', 1)[0]}"
+            skip_reasons[reason_tag] = skip_reasons.get(reason_tag, 0) + 1
+            audit_records.append({
+                "uid": item.uid, "status": "skipped", "bucket": bucket, "plan_changed": plan_changed,
+                "baseline_cost": b_cost, "candidate_cost": c_cost, "cost_ratio": cost_ratio,
+                "skip_code": reason_tag, "skip_detail": err_wb,
+            })
+            continue
+        w_cand, err_wc = _exec_profile(sql_cand)
+        if w_cand is None:
+            skipped += 1
+            reason_tag = f"warmup_cand:{(err_wc or 'unknown').split(':', 1)[0]}"
+            skip_reasons[reason_tag] = skip_reasons.get(reason_tag, 0) + 1
+            audit_records.append({
+                "uid": item.uid, "status": "skipped", "bucket": bucket, "plan_changed": plan_changed,
+                "baseline_cost": b_cost, "candidate_cost": c_cost, "cost_ratio": cost_ratio,
+                "skip_code": reason_tag, "skip_detail": err_wc,
+            })
+            continue
+
+        # Paired alternating ABBA timing to cancel OS/PG buffer drift
+        order = ("base", "cand", "cand", "base") if idx % 2 == 0 else ("cand", "base", "base", "cand")
+        b_profs: list[dict] = []
+        c_profs: list[dict] = []
+        fail_tag: str | None = None
+        fail_detail: str | None = None
+        for r_idx, arm in enumerate(order):
+            prof, err = _exec_profile(sql_base if arm == "base" else sql_cand)
+            if prof is None:
+                fail_tag = f"round{r_idx}_{arm}:{(err or 'unknown').split(':', 1)[0]}"
+                fail_detail = err
+                break
+            (b_profs if arm == "base" else c_profs).append(prof)
+
+        if fail_tag is not None:
+            skipped += 1
+            skip_reasons[fail_tag] = skip_reasons.get(fail_tag, 0) + 1
+            audit_records.append({
+                "uid": item.uid, "status": "skipped", "bucket": bucket, "plan_changed": plan_changed,
+                "baseline_cost": b_cost, "candidate_cost": c_cost, "cost_ratio": cost_ratio,
+                "skip_code": fail_tag, "skip_detail": fail_detail,
+            })
+            continue
+
+        b_execs = [p["exec_ms"] for p in b_profs]
+        c_execs = [p["exec_ms"] for p in c_profs]
+        b_plans = [p["plan_ms"] for p in b_profs]
+        c_plans = [p["plan_ms"] for p in c_profs]
+        b_med = float(np.median(b_execs))
+        c_med = float(np.median(c_execs))
+        bp_med = float(np.median(b_plans))
+        cp_med = float(np.median(c_plans))
+
+        rec = {
+            "uid": item.uid,
+            "status": "timed",
+            "plan_changed": plan_changed,
+            "bucket": bucket,
+            "order": list(order),
+            "base_exec_ms_rounds": b_execs,
+            "cand_exec_ms_rounds": c_execs,
+            "base_plan_ms_rounds": b_plans,
+            "cand_plan_ms_rounds": c_plans,
+            "baseline_ms": b_med,
+            "candidate_ms": c_med,
+            "baseline_plan_ms": bp_med,
+            "candidate_plan_ms": cp_med,
+            "speedup_ratio": b_med / max(1e-6, c_med),
+            "delta_ms": c_med - b_med,
+            "baseline_cost": b_cost,
+            "candidate_cost": c_cost,
+            "cost_ratio": cost_ratio,
+            "baseline_plan_hash": b_profs[0]["plan_hash"],
+            "candidate_plan_hash": c_profs[0]["plan_hash"],
+            "baseline_join_ops": b_profs[0]["join_ops"],
+            "candidate_join_ops": c_profs[0]["join_ops"],
+            "baseline_shared_hit_blocks": int(np.median([p["shared_hit_blocks"] for p in b_profs])),
+            "baseline_shared_read_blocks": int(np.median([p["shared_read_blocks"] for p in b_profs])),
+            "candidate_shared_hit_blocks": int(np.median([p["shared_hit_blocks"] for p in c_profs])),
+            "candidate_shared_read_blocks": int(np.median([p["shared_read_blocks"] for p in c_profs])),
+        }
+        per_query.append(rec)
+        audit_records.append(rec)
+
+    client.cursor.execute("SELECT set_config('statement_timeout', '120000', true)")
+
+    audit_path_str: str | None = None
+    if audit_jsonl_path is not None:
+        dest = Path(audit_jsonl_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("w", encoding="utf-8") as fh:
+            for r in audit_records:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        audit_path_str = str(dest)
+
+    if not per_query:
+        return {
+            "timed_queries": 0,
+            "plan_changed_queries": len(changed_rows),
+            "total_workload_queries": len(rows),
+            "include_unchanged": bool(include_unchanged),
+            "skipped": skipped,
+            "skip_reasons": skip_reasons,
+            "audit_jsonl_path": audit_path_str,
+        }
+
+    # Primary headline stats remain on changed queries (or all timed queries if include_unchanged=True)
+    changed_timed = [q for q in per_query if q["plan_changed"]]
+    primary = changed_timed if changed_timed else per_query
+    b_arr = np.array([q["baseline_ms"] for q in primary], dtype=np.float64)
+    c_arr = np.array([q["candidate_ms"] for q in primary], dtype=np.float64)
+    ratios = c_arr / np.maximum(1e-6, b_arr)
+
+    all_b_exec = float(sum(q["baseline_ms"] for q in per_query))
+    all_c_exec = float(sum(q["candidate_ms"] for q in per_query))
+    all_b_plan = float(sum(q["baseline_plan_ms"] for q in per_query))
+    all_c_plan = float(sum(q["candidate_plan_ms"] for q in per_query))
+    base_e2e = all_b_exec + all_b_plan + float(base_inference_ms)
+    cand_e2e = all_c_exec + all_c_plan + float(cand_inference_ms) + float(sketch_overhead_ms)
+
+    drop_bucket = [q for q in per_query if q["bucket"] == "cost_drop_gt_5pct"]
+    jitter_bucket = [q for q in per_query if q["bucket"] == "near_tie_pm_5pct"]
+    rise_bucket = [q for q in per_query if q["bucket"] == "cost_rise_gt_5pct"]
+
+    return {
+        "plan_changed_queries": len(changed_rows),
+        "total_workload_queries": len(rows),
+        "include_unchanged": bool(include_unchanged),
+        "timed_queries": len(primary),
+        "timed_all_queries": len(per_query),
+        "skipped": skipped,
+        "skip_reasons": skip_reasons,
+        "audit_jsonl_path": audit_path_str,
+        "protocol": "warmed alternating ABBA EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) with CARD_PUSH_ANCHOR",
+        "baseline_total_ms": float(np.sum(b_arr)),
+        "candidate_total_ms": float(np.sum(c_arr)),
+        "total_latency_change_pct": float((np.sum(c_arr) / max(1e-9, np.sum(b_arr)) - 1.0) * 100.0),
+        "baseline_p50_ms": float(np.percentile(b_arr, 50)),
+        "candidate_p50_ms": float(np.percentile(c_arr, 50)),
+        "baseline_p95_ms": float(np.percentile(b_arr, 95)),
+        "candidate_p95_ms": float(np.percentile(c_arr, 95)),
+        "geom_mean_latency_ratio": float(np.exp(np.mean(np.log(ratios)))),
+        "faster_gt_5pct_count": int(np.sum(ratios < 1.0 / 1.05)),
+        "slower_gt_5pct_count": int(np.sum(ratios > 1.05)),
+        "net_faster_gt_5pct": int(np.sum(ratios < 1.0 / 1.05) - np.sum(ratios > 1.05)),
+        "three_column_breakdown": {
+            "full_workload_e2e": {
+                "count": len(per_query),
+                "includes_unchanged": bool(include_unchanged),
+                "base_exec_ms": all_b_exec,
+                "cand_exec_ms": all_c_exec,
+                "base_plan_ms": all_b_plan,
+                "cand_plan_ms": all_c_plan,
+                "base_inference_ms": float(base_inference_ms),
+                "cand_inference_ms": float(cand_inference_ms),
+                "sketch_overhead_ms": float(sketch_overhead_ms),
+                "base_e2e_ms": base_e2e,
+                "cand_e2e_ms": cand_e2e,
+                "e2e_change_pct": float((cand_e2e / max(1e-9, base_e2e) - 1.0) * 100.0),
+            },
+            "significant_cost_drop_gt_5pct": _summarize_bucket(drop_bucket),
+            "near_tie_jitter_pm_5pct": _summarize_bucket(jitter_bucket),
+            "cost_rise_gt_5pct": _summarize_bucket(rise_bucket),
+        },
     }
 
 

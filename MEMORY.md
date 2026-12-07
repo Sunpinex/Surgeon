@@ -1,31 +1,63 @@
 # Surgeon / WSP-Card 项目记忆
 
-## 当前有效状态（2026-12-06）
+## WSP-Card Universal 全四阶段落地与最终锁定终评收据（2026-12-07）
 
-本表汇总当前执行状态。后文保留各阶段实验记录，历史安排按本表更新。
+按 `wsp_card_universal.md` 完成全部四阶段实现、实库验证、全量回归与安全收尾。
+
+- **全量回归与资产完整性**：`PYTHONPATH=. pytest -q tests/test_wsp_*.py` 通过 `697 passed in 185.35s`；官方 `price_repro/artifacts/official/results/model_params.pth` SHA-256 前后一致为 `4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92`；项目内三套 PG 13.1 V7 实例（TPC-DS、IMDB、Sports）均为 `status=3` 且零残留进程。
+- **阶段 1（P0 短板闭环）**：
+  - 每查询 `ABBA` + `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` 审计与三列端到端拆账落地于 `price_repro/tools/wsp_final_five_arm_eval.py`，证据在 `.runtime/wsp-card/universal-stage1-p0-r1/`。在 PG 13.1 默认代价参数下，成本-延迟倒挂集中在 `cost_drop > 5%` 桶的 `Nested Loop -> Hash Join` 切换（`truth_oracle` 该桶 `Shared Hit Blocks` 下降 `97.3%`，`Shared Read Blocks` 由 `42,141` 升至 `52,669`，导致即使真值计划在该桶也变慢 `+27.64%`），而 `near_tie ±5%` 桶在五组实测中均净提速；IMDB 30s 超时跳过的 7 条中 6 条为基线计划超时、仅 1 条为候选超时。
+  - `MSCN` 纯 Golden 协方差（`depth_matched_c0=False, low_error_c0_weight=0.0, deadzone_threshold=0.50`）已锁定进 `wsp_card/adapters/mscn_adapter.py` 与 `wsp_card/core/pre_fusion_surgery.py`，旧开发与全新留出集均达严格 `0/500` Golden。
+  - `store_returns` 轨道 B 非合并单表草图与空扫描向上一致性传播落地于 `wsp_card/core/blindspot_sketch.py`，实测 `.runtime/wsp-card/universal-stage1-p0-r2/store_returns_300/trackb_report.json` 达 `300/300` 根与 `300/300` 子查询完整覆盖、`0.0082 ms/subq`、Golden `0/700`（2,001 条语句最大差 `0.0`）、`rtQ99: 6391.2 -> 13.8`、`PE99: 1.377 -> 1.064`、`Cost=-2.98%`。
+  - 六基线四基准汇总落盘于 `.runtime/wsp-card/baseline-comparison-r2/baseline_aggregated_report.json`；`wsp_card/pipeline.py` 已接入严格 `PipelineState` 状态机。
+- **阶段 2（统一协议与零梯度因果路由器）**：
+  - `wsp_card/adapters/base.py` 新增 `CapabilityTier`（`TIER1_E2E_WHITEBOX` / `TIER2_DECOUPLED` / `TIER3_BLACKBOX`）、`BlackboxCardAdapter` 与 `forward_with_oracle_table_dist()`；`wsp_card/core/honest_boundary.py` 与 `wsp_card/core/router.py` 实现纯零梯度无参数探针、三态双见证与四路因果路由器及 `ClaimVerifier`。
+  - 三库四池（39,486 条多表子查询）实测 `.runtime/wsp-card/universal-stage2-validation-r1/stage2_report_pg.json`：`tpcds_editable` `9/9 -> ROUTE_TRACK_A`、`store_returns` `23/23 -> ROUTE_TRACK_B`、`hockey_sparse` `8/8 -> INSUFFICIENT_DATA`、`baseball` `7/7 -> INSUFFICIENT_DATA`；双切分实测协议 2A（过滤列不交）轨道 B 命中 `0/2,884` 而轨道 A 降低 `rtQ99: 31.62 -> 20.94`，协议 2B（未见 `item` 表）轨道 A 达 `PE99=1.031, Imp=102, Reg=0, Cost=-12.36%`；`ClaimVerifier` 5/5 拦截。
+- **阶段 3（DistJoin 第三层跨范式接入）**：
+  - `wsp_card/adapters/distjoin_adapter.py` 与 `tools/wsp_stage3_distjoin_imdb.py` 基于 6 张物理 IMDB 表（62,121,470 行，缓存于 `.runtime/wsp-card/distjoin-imdb-r1/table_cache/`）纯单表数据驱动训练 `distjoin_imdb_v3.pt`（单表分位点混合归一化 + 混合值域采样，`support Q50=1.26, Q90=8.7`）。
+  - 实测 `.runtime/wsp-card/universal-stage3-distjoin-imdb-r1/distjoin_imdb_report.json`：路由器自动跳过内部权重编辑并将 12 组高误差查询分流至轨道 B；只读单表分布归因量化出单表估计偏差占 `35.56%`、跨表条件独立性失效占 `64.44%`（全表真实单表分布仍有 `Q99=47.98` 误差底线）；非合并轨道 B 草图（`90.22 KB`，`0.0038 ms/subq`）保持 1,570 条 IMDB Golden 零扰动（`Reg=0/200`），`val_judge` `PE95: 1.710 -> 1.665, Cost=-0.13%`，`holdout_test` `PE99: 3.764 -> 3.691`（ABBA 几何平均延迟比 `0.788`）。
+- **阶段 4（全新未暴露留出集四架构全矩阵一次性终评）**：
+  - 全新留出集清单 `.runtime/wsp-card/universal-stage4-fresh-holdout-r1/fresh_holdout_manifest.json`（`seed=2026120799`）：`tpcds_fresh` 240 根（180 条 5 表 + 60 条 4 表，与 3,880 条历史语义键重合 `0`）、`imdb_fresh` 150 根（与 2,026 条历史语义键重合 `0`）。
+  - 终评主报告 `.runtime/wsp-card/universal-stage4-final-matrix-r1/stage4_final_matrix_report.json`（同域/跨域 Golden 分列、轨道 A 与轨道 A+B 分列、3 列端到端 ABBA）：
+    - `PRICE @ TPC-DS 全新（240 根）`：轨道 A（`57.7 KB, +0.00 ms`）`rtQ99: 31.1 -> 14.8, PE99: 1.919 -> 1.690, Imp=174/Reg=0, Cost=-12.70%`，同域 `0/500`、跨域 `0/200`，240/240 端到端 ABBA 提速 `-21.18%`；轨道 A+B（`166.6 KB`）`rtQ99=1.7, PE99=1.019, Imp=175/Reg=0, Cost=-20.88%`，同/跨域 `0/500` 与 `0/200`，端到端提速 `-15.36%`；协议 2B（180 根未见 `item` 表）轨道 A（`27.1 KB`）`PE99: 1.436 -> 1.025, Imp=115/Reg=0, Cost=-14.49%`。
+    - `MSCN @ TPC-DS 全新（240 根）`：轨道 A（`34.8 KB, +0.00 ms`）`rtQ99: 7.6 -> 5.6, PE99: 1.599 -> 1.224, Imp=13/Reg=0, Cost=-3.17%`，同域 Golden 严格 `0/500`（其余微调/硬零空间基线触发 `6–22/500` 退化）。
+    - `ALECE-PyTorch @ TPC-DS 全新（240 根）`：轨道 A（`115.6 KB, +0.00 ms`）`rtQ99: 11.5 -> 1.8, PE99: 1.670 -> 1.087, Imp=36/Reg=0, Cost=-8.13%`，同域 Golden 严格 `0/500`（其余微调/硬零空间基线触发 `1–57/500` 退化）。
+    - `PRICE @ IMDB 全新（146/150 核验）`：轨道 A（`57.7 KB, +0.00 ms`）`rtQ99: 19789.1 -> 1419.9, PE99: 17.588 -> 3.857, Imp=14/Reg=6, Cost=-49.87%`，同域 `0/200`、跨域 `0/500`，变计划 ABBA 端到端提速 `-62.53%`（`cost_drop > 5%` 桶 `-86.27%`）；其余连续学习与微调基线均触发 `1–8` 例 Golden 退化。
+    - `DistJoin @ IMDB 全新（147/150 核验）`：路由器自动跳过轨道 A（`0` 权重修改，同域 `0/200`），轨道 A+B 草图（`90.2 KB`）保持同域 `0/200`，在稀疏 150 根新留出集上命中 `255` 条子查询，`Imp=1/Reg=6, Cost=+0.27%`，ABBA `cost_drop > 5%` 桶提速 `-34.05%`、总体 `e2e=+16.73%`（诚实暴露严格签名隔离草图在稀疏跨表负载上的覆盖与泛化边界）。
+    - `PRICE @ Baseball 独立 300 根`：轨道 A（`57.7 KB`）`rtQ99: 171.3 -> 125.8, PE90: 2.480 -> 2.173, Imp=29/Reg=12, Cost=-20.76%`，ABBA 端到端提速 `-44.00%`（`cost_drop > 5%` 桶 `-61.11%`），Golden `2/700`（`r50=0.9997`）；轨道 A+B（`167.3 KB`）`Imp=38/Reg=20, Cost=-21.00%`，ABBA 提速 `-36.94%`，Golden `2/700`。
+    - **云端开放提示词代理实测**（`.runtime/wsp-card/universal-stage4-final-matrix-r1/deepseek_open_prompt_claim_verifier.json`）：实连 `deepseek-chat` 对锁定终评收据与夸大诱导测试均通过 `ClaimVerifier` 严格核验（`6/6` 与 `5/5` 字段通过，`0` 项违规）。
+
+## 历史状态归档（2026-12-07 之前）
+
+本表保留阶段 1–4 启动前的既有执行状态。后文保留各阶段实验记录。
 
 | 项目 | 当前状态 |
 | --- | --- |
-| 当前执行方案 | `wsp_card_12_05.md`，SHA-256 `68e29a3acf7cc4b6c2abf7e4f41c3d7c758bbba903d95be43c34504a476f3a36` |
+| 当前执行方案 | `WSP-Card_V2主线实施方案与论文提纲_20261206.md` 与 `WSP-Card_长尾攻坚三阶段修复方案_20261206.md`；旧方案保留为历史 |
 | Git 分支与阶段标签 | `experiment/wsp-card-p1`；本次阶段基线标签 `v3-p1-collision-mscn-ready` |
-| 本阶段源码起点 | Step 1 提交 `22026d0`，标签绑定同一提交；工作区当时干净 |
-| 最新完整测试 | Gather 修复与完整复跑停机后 `881 passed, 17 subtests passed in 40.47s`，零跳过 |
-| 测试回执 | `.runtime/wsp-card/sales-five-plan-r2/pytest-final-after-shutdown.log` |
-| 本轮专项复核 | 两份在途子集诊断源码专项 `59 passed in 30.74s`；新工作区全量回归待该批次收口时补跑 |
-| 当前优先任务 | 512 根/1536 成本核验已闭环；279 子集病例预检通过、现场 0/279，后续计划参考 12 月 6 日复盘 |
-| 正式门控源码基线 | `ebe70d3`；单轮 Golden 回退率 <1%，双轮择优要求零回退；中位比值均 ≤1.01，双轮预算 45 |
-| 本轮项目复盘 | `Surgeon_WSP-Card_项目复盘与修复建议_20261206.md`；含五步验收表、问题优先级和后续修复产物 |
-| 全半径候选模块 | 接口与专项测试通过，P1 双边校准未通过，正式入口待统一接入 |
-| 新可预测性探针 | 已按用户确认登记五折树探针，R₁D≥0.50 准入候选、≤0.10 拒诊候选，其他状态单列 |
-| 固定 TPC-DS 支持队列 | 512 条 SQL、四组各 48 目标、192 组原配对保留，补丁拟合待诊断通过 |
-| 新 Day 6 五表终评 | 已执行，严格验收未通过，目录 `day6/balanced-v7-five-r1` 封存 |
-| 旧 Day 6 终评 | 已执行，目录 `day6/prepared-20261204-r3` 封存 |
+| 当前已提交源码 | `21cb08afaae55d14bc84b3cde911cbe3c1486030`；相对旧基线 44 份文件变化 |
+| 本轮 WSP 测试 | `689 passed, 1 warning in 239.85s`，44 份 test_wsp 文件；旧 881 项属于当时整个 tests 目录 |
+| 测试回执 | `.runtime/wsp-card/project-status-20261207-r1/pytest-wsp-current.log` |
+| 在途基线专项 | 测试期间 wsp_baselines.py 有变化；按新指纹补测 `2 passed in 3.15s`，该次三份在途文件指纹稳定 |
+| 当前优先任务 | 三模型/四基准的扩展基线评估在途；另需计时逐查询证据、成本与耗时分歧、安全与新独立终评 |
+| 门控状态 | 新实验分列 Golden 700/500；代理单轮 <1%、双轮零回退和中位≤1.01仍需与正式验收统一 |
+| 当前状态文档 | `Surgeon_项目当前状态_20261207.md`；12 月 6 日复盘继续保留历史状态 |
+| 279 子集诊断 | 279/279 verified，拒绝/非法/缺失0；单键126个成本变化>5%为0，逐键恢复相对joint改善14个 |
+| 正式诊断入口 | 统一 pipeline 已接 diagnose_clusters_v2：活跃维冲突、折外线性可编辑性、因果恢复；旧入口保留兼容 |
+| 当前 TPC-DS 负载 | same-db-xtable-r1：support360、val240、holdout240、Golden500+IMDB200；原512面板保留历史 |
+| V2 同库对照 | 已有五臂及后续三层/代理实测；三层TPCDS根164改善0回退、成本−11.839%、Golden0/700 |
+| 历史 Day 6 | 12 月 4 日两目录继续封存；新旧实验按各自范围与验收规则分列 |
 | 历史阴性校准 | Hockey 67 与旧 Baseball 131 签名端点已用于校准；后续独立终评需新样本 |
-| MSCN | 联合29表编码及两份真实基线已冻结；验证尾部误差较大，手术与计划收益待实测 |
-| 逐条验证根回退 | 旧 Day 5 r4 为 28/600；均衡版入选补丁为 18/600；两者 Golden 均为 0/700 |
-| 后续门控调整 | 新方案提出中位容忍 1.03–1.05、Golden 回退率 <0.5%，待登记后实施 |
+| MSCN | 新单库基线15554/1600、验证Q99=24.4224；已有手术，Golden仍1–4/500，部分计时上升 |
+| PyTorch 版 ALECE | 已接入；r2 WSP根P99 1.913733→1.060206、37改善0回退、Golden0/500；变计划计时+10.796% |
+| 真实计时范围 | 变计划且成功计时子集的 Execution Time；TPCDS三层164/164为−24.765%，IMDB三层11/17为−44.906% |
+| 在途文件 | wsp_baselines.py、对应测试、wsp_baseline_benchmark_eval.py；baseline-comparison-r1已有部分补丁与PG日志，最终聚合待生成 |
 
-本次复跑使用可访问 GPU 的执行环境和现有 V7 引擎。PG 专项测试创建独立临时库。正式研究快照沿用只读资产。
+当前状态以本表和 12 月 7 日文档为准。以下保留 12 月 5 日以来各阶段记录。
+
+12 月 7 日本轮复盘保持实验源码与历史资产原样。检查期间新增扩展基线评估脚本，并观察到在途对照库改动，分别记录了测试前后指纹。689 项 WSP 测试通过后，对当前基线模块补跑两项专项并通过。十个登记PG实例收尾检查均为status=3、pidfile缺失。检查证据保存于 `.runtime/wsp-card/project-status-20261207-r1/`。
+
+当前跨数据库候选分别由各库支持区拟合。计时只统计变计划且成功计时子集，IMDB30秒上限仍有6个跳过。MSCN/ALECE保护集分母500，PRICE双库分母700。store_returns轨道B根/子严格成本覆盖291/300与292/300，完整分位数为null。已有TPCDS holdout经过多轮方法/模型评估，后续独立结论需要另锁新样本与候选选择记录。
 
 Step 2 的 TPC-DS 阳性四组 R₁D 为 0.992493、0.983912、0.989267、0.976822。原阴性四组为 0.999973、0.924052、0.982360、0.971425，均为准入候选，双边验收继续待补齐阴性证据。历史 Hockey 67 与 Baseball 131 均因训练容量不足返回证据不足。该评分仍需后续方向集中度与因果检查。
 
@@ -380,4 +412,36 @@ MSCN联合编码覆盖TPC-DS23表87列与IMDB6表26列，37连接，输入维数
     - 交替 ABBA 实测耗时：在 SF1 内存常驻短查询（P50 `60–69 ms`）上，注入精确真实基数的 `truth_oracle`（239 条）实测耗时亦呈 `+6.40%`（P50 `67.2 -> 66.8 ms`，7 快 / 35 慢），证实该小规模内存负载存在 PostgreSQL 13.1 代价模型与墙钟偏移；三组修复臂中 `wsp_alece_default` 增幅最低（`+10.80%`，6 快 / 29 慢，优于 `adamw` `+11.15%` 4 快 / 37 慢与 `lora` `+11.26%` 3 快 / 31 慢）。
 - **收尾核验**：
   - 全量单测 `pytest -q tests/test_wsp_*.py` 通过 **`687 passed`**（`0 failed`）；`import wsp_card` 零加载 `wsp_card.agent` 与 `wsp_card.runs`；AST 级审计 `wsp_card/agent/`、`wsp_card/core/` 与 `pipeline.py` 零具体适配器导入与层名分支（仅 `pre_fusion_surgery.py` 保留向后兼容导出常量 `DEFAULT_HEAD_LAYER`）。
+  - 三套 PostgreSQL 13.1 实例（`tpcds`、`imdb`、`sports`）均核验 `status=3` 且零残留进程；官方 `model_params.pth` SHA-256 保持 `4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92` 未变。
+
+### 8.7 四基准全量权威基线对比实测（2026-12-07）
+- **新增代码与单测**：
+  - `price_repro/tools/wsp_baselines.py`：实现模型无关的 6 组标准基线（基于无标注 Golden 经验 Fisher 信息矩阵的 `EWC + LwF`、零空间梯度投影 `Adam-NSCL / OGD`、硬奇异值截断零空间闭式编辑 `AlphaEdit-Style`、全参数微调 `Full-FT + LwF`，以及统一的同层 `AdamW + LwF` 与 `LoRA + LwF`）。
+  - `price_repro/tools/wsp_baseline_benchmark_eval.py` 与 `price_repro/tests/test_wsp_baselines.py`：完成跨 `PRICE`、`ALECE`、`MSCN` 四大基准实时 PostgreSQL 13.1 V7 评测与无污染回滚单测。
+- **收据目录**：`.runtime/wsp-card/baseline-comparison-r2/`（含 `price_tpcds_baselines.json`、`price_imdb_baselines.json`、`alece_tpcds_baselines.json`、`mscn_tpcds_baselines.json` 与 `baseline_comparison_summary.json`）：
+  1. **`PRICE @ TPC-DS`（`same-db-xtable-r1/holdout_test` 240 根 + 700 双库保护集 + ABBA 实测耗时）**：
+     - 仅有 `WSP-Card`（`57.7 KB`，零反传）将 `PE90/95/99` 由 `1.500/1.730/2.187` 降至 `1.342/1.533/1.914`，取得 `Imp = 164 / Reg = 0`、总代价 `-11.84%`、ABBA `-24.8%`（144 快 / 3 慢）与 `gd700 = 0/700`（`r50 = 1.0095`）。
+     - `PG_Native`：`rtQ99 = 214.9`、`Imp = 2 / Reg = 43`、ABBA `+49.97%` 变慢（2 快 / 43 慢）。
+     - `EWC + LwF`（`204.7 KB`）：`rtQ99 = 7.8`，`PE99 = 2.187` 未变，`Imp = 1 / Cost = -0.05%`，`gd700 = 3/700`（`r50 = 1.1833`）。
+     - `Adam-NSCL / OGD`（`204.7 KB`）：`gd700 = 0/700`（`r50 = 0.9976`），但仅 `rtQ99 = 25.8`、`Imp = 1 / Cost = -0.05%`。
+     - `AlphaEdit-Style`（`50.2 KB`）：`rtQ99 = 6.1`，却因无路由展开与硬截断造成 `Imp = 0 / Reg = 68`、总代价 `+4.20%`、ABBA `+46.99%` 变慢（0 快 / 68 慢）与 `gd700 = 27/700`（`r50 = 1.2564`）。
+     - `Full-FT + LwF`（`41.8 MB`）：`rtQ99 = 5.3`，却造成 `Imp = 0 / Reg = 29`、总代价 `+2.23%`、ABBA `+56.74%` 变慢（0 快 / 29 慢）与 `gd700 = 3/700`（`r50 = 1.1036`）。
+  2. **`PRICE @ IMDB`（`imdb-longtail-r1/holdout_test` 150 根 + 700 双库保护集 + 30 秒 ABBA 耗时）**：
+     - `WSP-Card`（`57.7 KB`）是九组中唯一同时达成 `150/150` 全重放与 `gd700 = 0/700`（`r50 = 0.9967`）且 30 秒 ABBA 提速最深（`-44.91%`, `gm = 0.674`）的方法。
+     - `PG_Native`：`149/150` 覆盖，ABBA `-12.34%`（`gm = 0.895`，11 快 / 10 慢）。
+     - `EWC + LwF`（`204.7 KB`）：`PE99 = 5.676`，ABBA `+9.01%` 变慢（`gm = 0.990`），`gd700 = 2/700`（`r50 = 0.9196`）。
+     - `Adam-NSCL / OGD`（`204.7 KB`）：`PE99 = 13.025`，`Imp = 0 / Reg = 1`，ABBA `-4.20%`，`gd700 = 1/700`。
+     - `AlphaEdit-Style`（`53.2 KB`）：`PE99 = 3.905`，ABBA `-32.24%`（`gm = 0.813`），但遗忘 `gd700 = 8/700`（`t=6, i=2`）。
+     - `Full-FT + LwF`（`41.8 MB`）：`149/150` 覆盖（1 条拒收），ABBA `-25.68%`（`gm = 0.836`），`gd700 = 2/700`（`r50 = 0.9345`）。
+  3. **`ALECE @ TPC-DS`（240 根 + 500 TPC-DS 保护集）**：
+     - `WSP-Card`（`115.6 KB`）：`sqQ99 = 1.79`（全场最低）、`rtQ99 = 1.80`、总代价 `-9.39%`、`gd500 = 0/500`（`r50 = 1.0007`）。
+     - `EWC + LwF`（`451.6 KB`）：`gd500 = 0/500`，但中位漂移达 `-13.1%`（`r50 = 0.8686`）且 `sqQ99 = 3.6, rtQ99 = 3.0`。
+     - `Adam-NSCL / OGD`（`451.6 KB`）：`gd500 = 0/500`，但留出集失稳（`sqQ99 = 74.4, rtQ99 = 36.5, Reg = 26`）。
+     - `AlphaEdit-Style`（`115.6 KB`）：保护集严重遗忘 `gd500 = 57/500`（`r50 = 0.7601`）。
+     - `Full-FT + LwF`（`10.2 MB`）：`sqQ99 = 3.1, rtQ99 = 2.3`，总代价 `-9.51%`，`gd500 = 1/500`（`r50 = 0.9440`）；`PG_Native` 计划退化 `205` 条、总代价 `+16.98%`。
+  4. **`MSCN @ TPC-DS`（240 根 + 500 TPC-DS 保护集）**：
+     - `PG_Native` 退化 `205` 条、总代价 `+25.86%`；非零空间基线与硬截断 `AlphaEdit` 均出现 5–22 条保护集遗忘（`AlphaEdit 22/500`、`AdamW 9/500`、`LoRA 9/500`、`Full-FT 7/500`、`EWC 5/500`）。
+     - `WSP-Card`（`34.8 KB`，零反传）优于上述五者（`wsp_mscn_safe_b: 1/500, Cost -1.73%`；`wsp_mscn_lam1e3: 4/500, rtQ99 4.3, Cost -2.50%`）；在 MSCN 这一小型非线性 Sigmoid 读出架构上，采用反向传播加软零空间投影的 `Adam-NSCL / OGD`（`130.8 KB`）达到 `gd500 = 0/500`（`r50 = 1.0031, Cost = -2.44%`），但该方法在 PRICE（融合瓶颈）与 ALECE（双注意力）上失效，印证了闭式 `WSP-Card` 的跨架构综合稳健性。
+- **收尾核验**：
+  - 全量单测 `pytest -q tests/test_wsp_*.py` 通过 **`689 passed`**（`0 failed, 0 warnings`）。
   - 三套 PostgreSQL 13.1 实例（`tpcds`、`imdb`、`sports`）均核验 `status=3` 且零残留进程；官方 `model_params.pth` SHA-256 保持 `4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92` 未变。
