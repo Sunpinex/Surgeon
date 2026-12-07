@@ -28,13 +28,13 @@ sys.path.insert(0, str(PROJECT / "price_repro"))
 from cardest_doctor.integration.audit_inputs import _semantic_key
 from price.sql import parse_sql
 from price.stats import DatabaseStats
-from tools import wsp_baseline_benchmark_eval as bbe
+from tools import wsp_eval_baselines as bbe
 from tools import wsp_final_five_arm_eval as f5
 from tools import wsp_high_headroom_step2_eval as hh
 from tools import wsp_longtail_eval as lt
 from tools import wsp_same_db_export as exp_mod
 from tools import wsp_single_db_mscn_run as mrun
-from tools import wsp_trackb_blindspot_eval as tb
+from tools import wsp_eval_blindspot_trackb as tb
 from wsp_card.adapters.alece_adapter import ALECEAdapter
 from wsp_card.adapters.alece_features import ALECEFeatures
 from wsp_card.adapters.mscn_adapter import MSCNAdapter

@@ -22,7 +22,6 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 from time import perf_counter
 from types import SimpleNamespace
@@ -37,10 +36,21 @@ sys.path.insert(0, str(PROJECT / "price_repro"))
 
 from price.sql import parse_sql
 from price.stats import DatabaseStats
-from tools import wsp_baseline_benchmark_eval as bbe
+from tools import wsp_eval_baselines as bbe
 from tools import wsp_final_five_arm_eval as f5
 from tools import wsp_high_headroom_step2_eval as hh
 from tools import wsp_longtail_eval as lt
+from tools.wsp_pg_eval_common import (
+    CKPT_PRICE,
+    IMDB_DATA,
+    IMDB_PG_CTL,
+    IMDB_SOCKET,
+    RUNTIME,
+    pg_cmd as _pg_cmd,
+    rebase_stmts as _rebase_stmts,
+    start_imdb_pg as _start_imdb_pg,
+    stop_imdb_pg as _stop_imdb_pg,
+)
 from wsp_card.adapters.distjoin_adapter import (
     DistJoinAdapter,
     DistJoinConfig,
@@ -64,12 +74,7 @@ from wsp_card.core.subquery_data import (
 )
 from wsp_card.runs.gate3_judge import _ReplayCache
 
-RUNTIME = PROJECT / ".runtime/wsp-card"
 IMDB_DIR = RUNTIME / "imdb-longtail-r1"
-IMDB_PG_CTL = RUNTIME / "day2/imdb-replay-r2/pg13-replay/bin/pg_ctl"
-IMDB_DATA = RUNTIME / "day2/imdb-replay-r2/data"
-IMDB_SOCKET = RUNTIME / "day2/imdb-replay-r2/socket"
-CKPT_PRICE = PROJECT / "price_repro/artifacts/official/results/model_params.pth"
 
 IMDB_TABLES_SPEC: dict[str, tuple[str, tuple[str, ...]]] = {
     "title": ("id", ("kind_id", "production_year", "episode_nr", "episode_of_id")),
@@ -79,24 +84,6 @@ IMDB_TABLES_SPEC: dict[str, tuple[str, tuple[str, ...]]] = {
     "movie_info_idx": ("movie_id", ("id", "info_type_id")),
     "movie_keyword": ("movie_id", ("id", "keyword_id")),
 }
-
-
-def _pg_cmd(pg_ctl: Path, data: Path, *args: str):
-    return subprocess.run([str(pg_ctl), "-D", str(data), *args], capture_output=True, text=True)
-
-
-def _start_imdb_pg(log_path: Path) -> None:
-    opts = (
-        f"-k {IMDB_SOCKET} -p 55448 "
-        "-c listen_addresses= -c default_transaction_read_only=on -c autovacuum=off"
-    )
-    res = _pg_cmd(IMDB_PG_CTL, IMDB_DATA, "-l", str(log_path), "-o", opts, "-w", "start")
-    assert res.returncode == 0, f"IMDB PG start failed: {res.stderr}"
-
-
-def _stop_imdb_pg() -> None:
-    _pg_cmd(IMDB_PG_CTL, IMDB_DATA, "-m", "fast", "-w", "stop")
-    assert _pg_cmd(IMDB_PG_CTL, IMDB_DATA, "status").returncode == 3
 
 
 INT32_NULL = np.int32(-2147483648)
@@ -685,13 +672,6 @@ def run_stage3_distjoin(out_dir: Path, *, num_buckets: int = 256, run_abba: bool
 
     # Wrap stmts so `baseline` holds DistJoin baseline for fair PG V7 P-error/cost comparison
     # (keep w=1 as PG standalone `st.pg` just like PRICE/MSCN/ALECE protocol, and w>=2 as DistJoin!)
-    def _rebase_stmts(stmts_d, base_pm):
-        from tools import wsp_same_db_export as exp_mod
-        return {
-            s: exp_mod.Statement(st.pg, st.truth, float(base_pm[s]) if (st.width >= 2 and s in base_pm) else float(st.baseline), st.upper, st.width)
-            for s, st in stmts_d.items()
-        }
-
     val_stmts_dj = _rebase_stmts(val_stmts, val_pred_base)
     ho_stmts_dj = _rebase_stmts(ho_stmts, ho_pred_base)
 

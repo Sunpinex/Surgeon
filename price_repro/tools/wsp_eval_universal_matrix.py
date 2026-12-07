@@ -25,17 +25,12 @@ import argparse
 from contextlib import closing
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import random
-import subprocess
 import sys
-import time
 from time import perf_counter
 import urllib.request
 
 import numpy as np
-import psycopg2
 import torch
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -44,16 +39,25 @@ sys.path.insert(0, str(PROJECT / "price_repro"))
 from cardest_doctor.integration.audit_inputs import _semantic_key
 from price.sql import parse_sql
 from price.stats import DatabaseStats
-from tools import wsp_baseline_benchmark_eval as bbe
+from tools import wsp_eval_baselines as bbe
 from tools import wsp_baselines as base_lib
 from tools import wsp_baseball_dualtrack_eval as bbd
+from tools import wsp_eval_distjoin_imdb as dj_mod
 from tools import wsp_final_five_arm_eval as f5
 from tools import wsp_high_headroom_step2_eval as hh
 from tools import wsp_longtail_eval as lt
 from tools import wsp_same_db_export as exp_mod
 from tools import wsp_single_db_mscn_run as mrun
-from tools import wsp_stage3_distjoin_imdb as dj_mod
 from tools.wsp_high_headroom_step2_eval import SupportRow
+from tools.wsp_pg_eval_common import (
+    CKPT_PRICE as CKPT,
+    RUNTIME,
+    WEIGHT_SHA,
+    eval_imdb_resilient as _eval_imdb_resilient,
+    open_imdb_client_retry as _open_imdb_client_retry,
+    start_imdb_pg,
+    stop_imdb_pg,
+)
 from wsp_card.adapters.alece_adapter import ALECEAdapter
 from wsp_card.adapters.alece_features import ALECEFeatures
 from wsp_card.adapters.distjoin_adapter import DistJoinAdapter
@@ -65,7 +69,7 @@ from wsp_card.core.blindspot_sketch import (
     apply_blindspot_sketch_cards,
     fit_blindspot_sketch,
 )
-from wsp_card.core.pg_judge import AuditItem, _q_error, _summary, digest as pg_digest
+from wsp_card.core.pg_judge import digest as pg_digest
 from wsp_card.core.pre_fusion_surgery import (
     PreFusionStageConfig,
     default_alece_stages,
@@ -82,11 +86,8 @@ from wsp_card.core.subquery_data import (
     join_subgraph_signature,
     make_subquery_record,
 )
-from wsp_card.runs.gate3_judge import _ReplayCache, _native_metrics, _native_rows
+from wsp_card.runs.gate3_judge import _ReplayCache
 
-RUNTIME = PROJECT / ".runtime/wsp-card"
-CKPT = PROJECT / "price_repro/artifacts/official/results/model_params.pth"
-WEIGHT_SHA = "4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92"
 FRESH_DIR = RUNTIME / "universal-stage4-fresh-holdout-r1"
 
 
@@ -167,110 +168,6 @@ def _print_row(tag: str, row: dict) -> None:
         f"gdSame={gs_s:5s} gdCross={gc_s:5s}",
         flush=True,
     )
-
-
-def _open_imdb_client_retry(max_wait_s: float = 15.0):
-    deadline = perf_counter() + max_wait_s
-    last_exc = None
-    while perf_counter() < deadline:
-        try:
-            return lt._open_imdb_client()
-        except Exception as exc:
-            last_exc = exc
-            time.sleep(0.5)
-    raise RuntimeError(f"IMDB PG did not recover within {max_wait_s}s: {last_exc}")
-
-
-def _eval_imdb_resilient(
-    stmts,
-    roots,
-    base_map: dict[str, float],
-    cand_map: dict[str, float] | None,
-    quota: int,
-    cache,
-    *,
-    record_cache: bool,
-    known_baseline_crash_uids: set[str] | None = None,
-):
-    """Evaluate IMDB PG 13.1 V7 with automatic reconnect if a query triggers PG backend SIGSEGV."""
-    by_kind: dict[str, list[AuditItem]] = {"root": [], "subquery": []}
-    for _ord, uid, root_sql, child_sql, desc, child_desc in roots:
-        for kind, sql, raw in [("root", root_sql, desc), ("subquery", child_sql, child_desc)]:
-            if raw is None:
-                continue
-            rk, mapping = json.loads(raw)
-            truth = {k: stmts[s].truth for k, s in mapping.items()}
-            base = {k: min(float(stmts[s].upper), max(0.0, float(base_map.get(s, stmts[s].baseline)))) for k, s in mapping.items()}
-            if cand_map is None:
-                cand = dict(base)
-            else:
-                cand = {k: min(float(stmts[s].upper), max(0.0, float(cand_map.get(s, base[k])))) for k, s in mapping.items()}
-            upper = {k: stmts[s].upper for k, s in mapping.items()}
-            by_kind[kind].append(AuditItem(uid, "val_judge", kind, sql, rk, truth, base, cand, upper))
-
-    metrics, raw_rows = {}, {}
-    client = _open_imdb_client_retry()
-    try:
-        for kind, items in by_kind.items():
-            rows: list[dict] = []
-            refused = 0
-            reasons: dict[str, int] = {}
-            for item in items:
-                crash_key = f"{kind}:{item.uid}"
-                if known_baseline_crash_uids is not None and cand_map is not None and crash_key in known_baseline_crash_uids:
-                    refused += 1
-                    reasons["pg_backend_segfault_baseline_replay"] = reasons.get("pg_backend_segfault_baseline_replay", 0) + 1
-                    continue
-                try:
-                    r_one, ref_one, reas_one = _native_rows(
-                        client, (item,), allow_frozen=False, cache=cache, record_cache=record_cache
-                    )
-                    rows.extend(r_one)
-                    refused += int(ref_one)
-                    for rk_s, cnt in (reas_one or {}).items():
-                        reasons[rk_s] = reasons.get(rk_s, 0) + int(cnt)
-                except (psycopg2.OperationalError, psycopg2.InterfaceError, psycopg2.DatabaseError) as exc:
-                    refused += 1
-                    rtag = "pg_backend_segfault_replay_finalize"
-                    reasons[rtag] = reasons.get(rtag, 0) + 1
-                    if known_baseline_crash_uids is not None and cand_map is None:
-                        known_baseline_crash_uids.add(crash_key)
-                    print(f"[IMDB Resilient] {kind}/{item.uid} triggered PG backend recovery ({type(exc).__name__}); reconnecting...", flush=True)
-                    try:
-                        client.close()
-                    except Exception:
-                        pass
-                    time.sleep(1.0)
-                    client = _open_imdb_client_retry()
-
-            out = _native_metrics(items, rows, quota, refused, reasons)
-            root_vectors = {
-                arm: [_q_error(getattr(i, arm)[i.root_key], i.truth[i.root_key]) for i in items]
-                for arm in ("baseline", "candidate")
-            }
-            out["q_error"] = {arm: _summary(v) for arm, v in root_vectors.items()}
-            if rows:
-                bc = np.array([r["true_costs"]["baseline"] for r in rows], dtype=np.float64)
-                cc = np.array([r["true_costs"]["candidate"] for r in rows], dtype=np.float64)
-                oc = np.array([r["true_costs"]["truth"] for r in rows], dtype=np.float64)
-                ratio = cc / np.maximum(1e-12, bc)
-                imp = int(np.sum(ratio < 1.0 / 1.05))
-                reg = int(np.sum(ratio > 1.05))
-                out["plan_improvements_5pct"] = imp
-                out["plan_regressions_5pct"] = reg
-                out["net_plan_gain_5pct"] = imp - reg
-                out["regression_rate_pct"] = float(reg / len(rows) * 100.0)
-                out["total_cost_change_pct"] = float((np.sum(cc) / np.sum(bc) - 1.0) * 100.0)
-                out["oracle_total_cost_reduction_pct"] = float((1.0 - np.sum(oc) / np.sum(bc)) * 100.0)
-                out["verified_p_error_candidate"] = _summary([float(r["p_error"]["candidate"]) for r in rows])
-            metrics[kind] = out
-            raw_rows[kind] = rows
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
-    return metrics, raw_rows, by_kind
 
 
 def _fit_isolated_track_b_on_preds(
@@ -993,7 +890,7 @@ def run_distjoin_imdb_fresh(out_dir: Path, device: torch.device) -> dict:
     timing: dict[str, dict] = {}
     started_i = False
     try:
-        dj_mod._start_imdb_pg(out_dir / "pg_imdb_distjoin.log")
+        start_imdb_pg(out_dir / "pg_imdb_distjoin.log")
         started_i = True
         with closing(_open_imdb_client_retry()) as _probe_im:
             cache_im = _ReplayCache(pg_digest(_probe_im.deployment))
@@ -1050,7 +947,7 @@ def run_distjoin_imdb_fresh(out_dir: Path, device: torch.device) -> dict:
             print(f"[ABBA DistJoin/IMDB-F] 3-col={json.dumps(timing['wsp_track_ab']['three_column_breakdown'])}", flush=True)
     finally:
         if started_i:
-            dj_mod._stop_imdb_pg()
+            stop_imdb_pg()
         bbe._assert_all_pg_stopped()
 
     return {

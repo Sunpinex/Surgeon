@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import json
 import math
@@ -933,16 +933,37 @@ def load_blindspot_sketch(path: str | Path) -> BlindspotSketchPatch:
     return BlindspotSketchPatch.from_bytes(Path(path).read_bytes())
 
 
+
+# Backward-compatible re-exports of universal factorized Track-B module
+from .factorized_sketch import (
+    CompiledFactorizedSketch,
+    FactorizedSketchConfig,
+    FactorizedSoftNullspaceSketch,
+    apply_factorized_sketch_cards,
+    fit_factorized_soft_nullspace_sketch,
+    load_factorized_sketch,
+    predict_factorized_sketch_log_deltas,
+    save_factorized_sketch,
+)
+
 __all__ = [
     "BlindspotSketchPatch",
     "CompiledBlindspotSketch",
+    "CompiledFactorizedSketch",
+    "FactorizedSketchConfig",
+    "FactorizedSoftNullspaceSketch",
     "MAX_SKETCH_ENTRY_BYTES",
     "SketchFitConfig",
     "SubgraphSketchEntry",
     "apply_blindspot_sketch_cards",
+    "apply_factorized_sketch_cards",
     "enforce_query_plan_bounds",
     "fit_blindspot_sketch",
+    "fit_factorized_soft_nullspace_sketch",
     "load_blindspot_sketch",
+    "load_factorized_sketch",
+    "predict_factorized_sketch_log_deltas",
     "predict_sketch_log_deltas",
     "save_blindspot_sketch",
+    "save_factorized_sketch",
 ]

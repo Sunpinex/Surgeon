@@ -113,6 +113,8 @@ class WorkloadRouteReport:
     recommended_track_a_layers: tuple[str, ...]
     track_b_signatures: tuple[tuple[str, str], ...]
     oracle_table_decomposition: dict[str, Any] | None = None
+    track_b_strategy: str = "exact_signature"
+    track_b_strategy_meta: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -125,6 +127,8 @@ class WorkloadRouteReport:
             },
             "recommended_track_a_layers": list(self.recommended_track_a_layers),
             "track_b_signatures": [list(s) for s in self.track_b_signatures],
+            "track_b_strategy": self.track_b_strategy,
+            "track_b_strategy_meta": dict(self.track_b_strategy_meta),
             "oracle_table_decomposition": self.oracle_table_decomposition,
             "track_a_groups": [g.as_dict() for g in self.track_a_groups],
             "track_b_groups": [g.as_dict() for g in self.track_b_groups],
@@ -475,6 +479,21 @@ class UniversalCausalRouter:
                 )
 
         tb_sigs = tuple(dict.fromkeys((g.join_subgraph_sig, g.filter_cols_sig) for g in track_b))
+        # Select Track-B mode automatically by high-error signature concentration:
+        # dense repeated blindspot templates -> exact_signature; sparse multi-table workloads -> factorized_soft_nullspace
+        total_hi_err = int(sum(g.high_error_count for g in (*track_a, *track_b, *rejected, *insuff)))
+        dense_tb_hi_err = int(sum(g.high_error_count for g in track_b if g.n_independent_parents >= cfg.min_independent_parents))
+        dense_frac = float(dense_tb_hi_err / max(1, total_hi_err))
+        if (tier == CapabilityTier.TIER3_BLACKBOX or len(track_b) > 0) and total_hi_err > 0 and dense_frac < 0.50:
+            tb_strategy = "factorized_soft_nullspace"
+        else:
+            tb_strategy = "exact_signature"
+        tb_strategy_meta = {
+            "total_high_error_rows": total_hi_err,
+            "dense_track_b_high_error_rows": dense_tb_hi_err,
+            "dense_signature_concentration": round(dense_frac, 4),
+            "n_unique_groups": len(track_a) + len(track_b) + len(rejected) + len(insuff),
+        }
         return WorkloadRouteReport(
             capability_tier=tier.value,
             track_a_groups=tuple(track_a),
@@ -484,6 +503,8 @@ class UniversalCausalRouter:
             recommended_track_a_layers=tuple(rec_layers_all),
             track_b_signatures=tb_sigs,
             oracle_table_decomposition=oracle_decomp,
+            track_b_strategy=tb_strategy,
+            track_b_strategy_meta=tb_strategy_meta,
         )
 
 

@@ -1,5 +1,24 @@
 # Surgeon / WSP-Card 项目记忆
 
+## 项目文件整理、代码整合与 DistJoin 接入归档（2026-12-07）
+
+- **模块拆分与公共层收敛**：
+  - 将 `FactorizedSoftNullspaceSketch` 从 `price_repro/wsp_card/core/blindspot_sketch.py` 拆分为独立模块 `price_repro/wsp_card/core/factorized_sketch.py`（原模块保留兼容导出，`wsp_card/__init__.py` 直接指向新模块）。
+  - 新增 `price_repro/tools/wsp_pg_eval_common.py`，收敛 IMDB PG 13.1 启停、断连自动重连评测（`eval_imdb_resilient`）、200 条 IMDB 保护集核验（`eval_imdb_golden_200`）与基线语句重置（`rebase_stmts`），消除评测脚本间的重复实现与反向依赖。
+- **脚本规范重命名（8 份）**：`wsp_stage1_p0_closure.py -> wsp_eval_p0_forensics.py`、`wsp_stage2_universal_validation.py -> wsp_eval_universal_router.py`、`wsp_stage3_distjoin_imdb.py -> wsp_eval_distjoin_imdb.py`、`wsp_stage4_locked_final_eval.py -> wsp_eval_universal_matrix.py`、`wsp_factorized_trackb_eval.py -> wsp_eval_factorized_trackb.py`、`wsp_baseline_benchmark_eval.py -> wsp_eval_baselines.py`、`wsp_trackb_blindspot_eval.py -> wsp_eval_blindspot_trackb.py`、`wsp_build_fresh_unexposed_holdouts.py -> wsp_build_fresh_holdouts.py`。
+- **经用户确认清理的冗余文件（10 份）**：2 份 `.orig` 残留（`wsp_card/agent/analysis.py.orig`、`tests/test_wsp_agent_analysis.py.orig`）、4 份根目录旧方案与原始压缩包（`WSP-Card_V2主线实施方案与论文提纲_20261206.md`、`WSP-Card_长尾攻坚三阶段修复方案_20261206.md`、`DistJoin-main.zip`、`PRICE-reproduction.zip`）、4 份无引用旧脚本（`wsp_imdb_abba_30s.py`、`wsp_stage1_plan_critical_eval.py`、`wsp_mscn_longtail_eval.py`、`wsp_open_prompt_loop.py`）。
+- **整理后回归核验**：13 份核心与评测模块编译及导入检查通过，`PYTHONPATH=. pytest -q tests/test_wsp_*.py` 通过 `699 passed in 175.26s`；官方 `model_params.pth` SHA-256 保持 `4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92`。
+
+## 通用化因子分解软零空间轨道 B 落地与三范式实库验证（2026-12-07）
+
+- **核心实现**：在 `price_repro/wsp_card/core/factorized_sketch.py` 实现模型无关、纯零梯度的 `FactorizedSoftNullspaceSketch`（SQL 单表谓词分位点分桶 + 同表/跨表列对 + 二元连接边交叉特征，共用与轨道 A 相同的未中心化保护集协方差 $C_0$、软零空间投影 $P_\lambda$ 与输出死区门控）；`price_repro/wsp_card/core/router.py` 新增按高误差签名集中度自动切换 `exact_signature` / `factorized_soft_nullspace` 策略；新增测试 `price_repro/tests/test_wsp_factorized_sketch.py` 与评测工具 `price_repro/tools/wsp_eval_factorized_trackb.py`。
+- **全量回归与资产核验**：`PYTHONPATH=. pytest -q tests/test_wsp_*.py` 通过 `699 passed in 180.44s`；官方 `model_params.pth` SHA-256 仍为 `4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92`；三套项目内 PG 13.1 V7 实例均为 `status=3`。
+- **锁定唯一默认配置**（仅在 `DistJoin` `support -> val_judge` 与 200 条 IMDB 保护集上选定，`.runtime/wsp-card/universal-factorized-trackb-r1/dev_select_report.json`）：`lam_rel=1e-3, mu_rel=1.0, deadzone_threshold=1.0, anchor_weight=3.0, output_deadzone=0.90, min_cooccur=15`（补丁 `27.7–28.1 KB`，拟合 `< 1s`，推理 `~0.019 ms/subq`）。在 `DistJoin val_judge` 上将 `sqQ99: 29,291.2 -> 353.7`（83 倍降幅）、`rtQ99: 40,953.4 -> 1,268.5`（32 倍降幅）、`PE95: 1.710 -> 1.673`、`Imp=1 / Reg=0 / Cost=-0.09%`，200 条 IMDB 保护集严格 `0/199 (r50=1.0000)`（无软零空间 `No-P` 消融保护集退化 `3/199`、`PE99` 飙升至 `7.812`）。
+- **三范式跨留出集一次性终评**（`.runtime/wsp-card/universal-factorized-trackb-r1/factorized_trackb_universal_report.json`，同一锁定 `~28 KB` 配置，全部模型保护集 `gd_touched=0`、严格 `0` 退化、`r50=1.0000`）：
+  - `DistJoin v3`（第三层数据驱动黑盒）：相比旧版精确签名草图（`90.2 KB`，`sqQ99`/`rtQ99` 原地不动、`imdb_fresh` `PE99` 恶化至 `3.075`、`Reg=6`），新版将 `imdb_longtail_holdout` `sqQ99` 由 `5,548.4 -> 1,389.4`、`rtQ99` 由 `17,642.8 -> 5,912.1`，将全新 `imdb_fresh` `sqQ99` 由 `11,393.1 -> 2,678.8`、`rtQ99` 由 `6,245.0 -> 2,149.2`、`PE99` 守住 `2.438`、退化减半（`Reg: 6 -> 3`）；因 `DistJoin v3` 自身计划余量已很紧（`PE99=2.438`），保护集零扰动约束下计划代价仍有 `Imp=0/Reg=1~3` 轻微抖动。
+  - `PostgreSQL 13.1 Native`（第三层经典直方图黑盒，零神经网络）：`imdb_longtail_holdout` `sqQ99: 2,207.5 -> 1,157.0`、`PE99: 4.770 -> 3.910`、`Imp=3/Reg=2/Cost=-0.16%`，ABBA 端到端提速 `-33.68%`（降本桶 `-88.13%`）；全新 `imdb_fresh` `rtQ50: 16.40 -> 12.03`、`rtQ99: 2,981.1 -> 1,012.6`、`PE99: 4.456 -> 4.385`、`Imp=1/Reg=0`（降本桶 `-89.81%`），保护集 `0/197`。
+  - `PRICE`（第一层白盒纯外挂轨道 B 对照）：`imdb_longtail_holdout` `PE90: 2.271 -> 1.538`、`PE99: 13.025 -> 12.261`、`Imp=4/Reg=1/Cost=-0.11%`；全新 `imdb_fresh` `PE90: 3.815 -> 3.170`、`Cost=-2.21%`，ABBA 端到端提速 `-30.97%`（降本桶 `-90.29%`），保护集 `0/200`（同负载下内嵌轨道 A 为 `Cost=-49.87%`、`ABBA=-62.53%`，清晰呈现白盒内嵌手术相对黑盒外挂草图的额外红利）。
+
 ## WSP-Card Universal 全四阶段落地与最终锁定终评收据（2026-12-07）
 
 按 `wsp_card_universal.md` 完成全部四阶段实现、实库验证、全量回归与安全收尾。
@@ -14,7 +33,7 @@
   - `wsp_card/adapters/base.py` 新增 `CapabilityTier`（`TIER1_E2E_WHITEBOX` / `TIER2_DECOUPLED` / `TIER3_BLACKBOX`）、`BlackboxCardAdapter` 与 `forward_with_oracle_table_dist()`；`wsp_card/core/honest_boundary.py` 与 `wsp_card/core/router.py` 实现纯零梯度无参数探针、三态双见证与四路因果路由器及 `ClaimVerifier`。
   - 三库四池（39,486 条多表子查询）实测 `.runtime/wsp-card/universal-stage2-validation-r1/stage2_report_pg.json`：`tpcds_editable` `9/9 -> ROUTE_TRACK_A`、`store_returns` `23/23 -> ROUTE_TRACK_B`、`hockey_sparse` `8/8 -> INSUFFICIENT_DATA`、`baseball` `7/7 -> INSUFFICIENT_DATA`；双切分实测协议 2A（过滤列不交）轨道 B 命中 `0/2,884` 而轨道 A 降低 `rtQ99: 31.62 -> 20.94`，协议 2B（未见 `item` 表）轨道 A 达 `PE99=1.031, Imp=102, Reg=0, Cost=-12.36%`；`ClaimVerifier` 5/5 拦截。
 - **阶段 3（DistJoin 第三层跨范式接入）**：
-  - `wsp_card/adapters/distjoin_adapter.py` 与 `tools/wsp_stage3_distjoin_imdb.py` 基于 6 张物理 IMDB 表（62,121,470 行，缓存于 `.runtime/wsp-card/distjoin-imdb-r1/table_cache/`）纯单表数据驱动训练 `distjoin_imdb_v3.pt`（单表分位点混合归一化 + 混合值域采样，`support Q50=1.26, Q90=8.7`）。
+  - `wsp_card/adapters/distjoin_adapter.py` 与 `tools/wsp_eval_distjoin_imdb.py` 基于 6 张物理 IMDB 表（62,121,470 行，缓存于 `.runtime/wsp-card/distjoin-imdb-r1/table_cache/`）纯单表数据驱动训练 `distjoin_imdb_v3.pt`（单表分位点混合归一化 + 混合值域采样，`support Q50=1.26, Q90=8.7`）。
   - 实测 `.runtime/wsp-card/universal-stage3-distjoin-imdb-r1/distjoin_imdb_report.json`：路由器自动跳过内部权重编辑并将 12 组高误差查询分流至轨道 B；只读单表分布归因量化出单表估计偏差占 `35.56%`、跨表条件独立性失效占 `64.44%`（全表真实单表分布仍有 `Q99=47.98` 误差底线）；非合并轨道 B 草图（`90.22 KB`，`0.0038 ms/subq`）保持 1,570 条 IMDB Golden 零扰动（`Reg=0/200`），`val_judge` `PE95: 1.710 -> 1.665, Cost=-0.13%`，`holdout_test` `PE99: 3.764 -> 3.691`（ABBA 几何平均延迟比 `0.788`）。
 - **阶段 4（全新未暴露留出集四架构全矩阵一次性终评）**：
   - 全新留出集清单 `.runtime/wsp-card/universal-stage4-fresh-holdout-r1/fresh_holdout_manifest.json`（`seed=2026120799`）：`tpcds_fresh` 240 根（180 条 5 表 + 60 条 4 表，与 3,880 条历史语义键重合 `0`）、`imdb_fresh` 150 根（与 2,026 条历史语义键重合 `0`）。
