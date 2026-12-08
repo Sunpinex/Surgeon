@@ -1,5 +1,35 @@
 # Surgeon / WSP-Card 项目记忆
 
+## 矩阵补强与通用性完整闭环收据（2026-12-08，`matrix-closure-r1`）
+
+新增统一补强评测脚本 `price_repro/tools/wsp_eval_matrix_closure.py`，升级 `_auto_select_layer_stack()` 统一依据 `BaseCardAdapter.default_diagnostic_layers()` 自动发现固定维线性层栈，完成三项核心闭环实测（历史收据零改动）：
+
+1. **多架构统一零硬编码自动定标实测**（`.runtime/wsp-card/matrix-closure-r1/part1_auto_cal_report.json`，同一份 `AutoCalibrateConfig`、`allow_budget_relaxation=False`，`tpcds_fresh` 240 根 + 500 保护集）：
+   - `MSCN`（自动选层 `hidden_layer -> output`，自动选纯 Golden 协方差，`34.8 KB`）：`PE99: 1.599 -> 1.286, Imp=11 / Reg=0 / Cost=-2.74%`，500 保护集严格 `0/500 (r50=1.0038)`。
+   - `ALECE-PyTorch`（自动选层 `regressor.0 -> 2 -> 4`，`115.6 KB`）：`sqQ99: 3.8 -> 1.9, rtQ99: 11.5 -> 1.9, PE99: 1.670 -> 1.100, Imp=35 / Reg=0 / Cost=-8.16%`，500 保护集 `1/500 (r50=1.0035)`。
+   - `QueryFormer`（`max_pre_layers=3` 自动纳入前端树编码层 `enc_last_ffn`，`107.5 KB`）：`sqQ99: 24.9 -> 2.1, rtQ99: 67.1 -> 7.2, PE95: 1.660 -> 1.475, PE99: 1.919 -> 1.653, Cost=-4.21%`，500 保护集严格 `0/500 (r50=1.0036)`；240/240 全负载 ABBA 端到端提速 **`-5.52%`**（30 条降本 >5% 查询 **30/30 全部变快、0 变慢**，降本桶 `-23.67%`）。
+   - `PRICE`：因存在 `pg_log` 3-D 跳连瓶颈，普通直连自动定标在严格保护集预算下诚实弃权（`0/500 · 0/200`），实证 `Route-and-Unfold` 的结构必要性。
+2. **IMDB 基线行补齐与 TPC-DS 对手全量 240/240 ABBA 墙钟对决**（`.runtime/wsp-card/matrix-closure-r1/part2_baselines_abba_report.json`）：
+   - `PRICE @ IMDB fresh (150)` 补齐全部 6 基线：`adamw_matched`（`204.7 KB, Cost=-47.42%`, 保护集 **`2/200`** 退化）、`lora_matched`（`57.7 KB, Cost=-50.63%`, 保护集 **`2/200 · 1/500`** 退化），至此 6 大经典基线在该基准均触发保护集退化，仅 `WSP Track A` 达成 `0/200 · 0/500`。
+   - `PRICE @ TPC-DS fresh (240)` 同场 240/240 全负载 3 列 ABBA 实测：`WSP Track A` (`57.7 KB`) 提速 **`-21.18%`**（162 快 / 1 慢）；`adam_nscl_ogd` (`204.7 KB`) **`-0.01%`**；`full_ft_lwf` (`41.8 MB`) **反向变慢 `+4.95%`**（30 条升本查询 0 快 / 30 慢，耗时 `+61.18%`）；`alphaedit_style` (`50.2 KB`) **反向变慢 `+7.33%`**（62 条升本查询 0 快 / 62 慢，耗时 `+49.09%`）。
+3. **PG Native 跨库因子分解轨道 B 与 SSD 代价敏感性闭环**（`.runtime/wsp-card/matrix-closure-r1/part3_ssd_and_pg_tb_report.json`）：
+   - `PG 13.1 Native @ TPC-DS fresh (240)` 复用同一锁定因子分解草图（`7.2 KB`，拟合 `0.956s`，零神经网络）：`sqQ99: 211.0 -> 1.6, rtQ99: 212.3 -> 1.6, PE99: 1.919 -> 1.048, Imp=211 / Reg=0 / Cost=-22.81%`，500 保护集 `gd_hits=0`、严格 `0/500 (r50=1.0000)`；240/240 全负载 ABBA 真实提速 **`-21.21%`**（211 条降本查询 `-23.18%`，164 快 / 30 慢）。
+   - SSD 校准代价参数敏感性（只读会话 `SET random_page_cost = 1.1`，零配置改动）：`ALECE Track A` 全负载 ABBA 由默认参数 `+5.70%` 逆转为净提速 **`-0.21%`**（降本桶由 `1 快 30 慢` 逆转为 `7 快 5 慢`，与真值 `truth_oracle` `-0.70%` 同向），`MSCN Track A` 由 `+1.86%` 倒挂消除至持平（`+0.006%`）。
+
+## QueryFormer（VLDB 2022）接入、模型无关自动定标与双库实库闭环（2026-12-08）
+
+- **新增模块与通用核心升级**：
+  - 计划树与统计编码器 `price_repro/wsp_card/adapters/queryformer_features.py`：只读 PG `EXPLAIN (FORMAT JSON)` 物理计划树脱敏缓存（零 `ANALYZE` 与零执行期字段）、固定种子 1,000 行物理表位图抽样压缩（`np.packbits`）、50 桶列直方图切片以及树高/最短路径/祖先注意力偏置矩阵。
+  - 忠实 PyTorch 模型与白盒适配器 `price_repro/wsp_card/adapters/queryformer_adapter.py`：完整实现 `FeatureEmbed`、`TreeMultiHeadAttention`、`TreeEncoderLayer`、全局 `<SUPER>` 超节点与原论文 `Sigmoid` 归一化读出头；声明 `CapabilityTier.TIER1_E2E_WHITEBOX`，`native_readout_target()` 返回 `None`，由核心引擎经双向有限差分探针零梯度编辑非线性输出头；仅暴露通用 `forward_grad()` 即自动兼容 `wsp_baselines.py` 全部经典基线。
+  - 模型无关零梯度自动定标器 `auto_calibrate_pre_fusion()`（位于 `price_repro/wsp_card/core/pre_fusion_surgery.py`）：仅依赖 `BaseCardAdapter` 自动发现末端线性层栈，在 `support` 内部按父查询分组做 80/20 离线校准，结合严格保护集扰动门限（默认 `allow_budget_relaxation=False, max_golden_rms=0.025, max_golden_p99_diff=0.08, min_calibration_score=0.02`）自动选择阻尼与死区并在无安全净收益时弃权，彻底消除按模型硬编码超参配方。
+  - 新增双库评测脚本 `price_repro/tools/wsp_eval_queryformer.py` 与单元测试 `price_repro/tests/test_wsp_queryformer.py`（6 项专项测试）。
+- **TPC-DS 实库终评**（`.runtime/wsp-card/queryformer-tpcds-r1/queryformer_tpcds_report.json`，24,820 条只读 `EXPLAIN` 均值 `0.218 ms/条`，冻结基线 2.40M 参数）：
+  - `UniversalCausalRouter` 识别 `TIER1_E2E_WHITEBOX`（`route_track_a=9, route_track_b=3`）；`auto_calibrate_pre_fusion()` 零模型硬编码选中 `['pred_fc1', 'pred_fc2', 'pred_out']` 与 `lam_rel=1e-4, mu_rel=0.015, deadzone=0.5, pure_golden_c0=True`（`59.1 KB, +0.00 ms`）。
+  - 全新未暴露 `tpcds_fresh`（240 根）+ 500 保护集实测：`sqQ99: 24.9 -> 3.8`、`rtQ99: 67.1 -> 13.5`、`PE90: 1.439 -> 1.386`、`PE95: 1.660 -> 1.551`、`PE99: 1.919 -> 1.874`、`Imp=31 / Reg=0 / Cost=-3.03%`，500 保护集严格 `0/500 (r50=1.0024)`（`no_p` `r50=1.1967`，`AdamW/LoRA/EWC/AlphaEdit` `r50=1.0165–1.0331`）；240/240 全量 3 列 ABBA 端到端耗时降低 `-4.86%`，31 条降本 >5% 查询真实执行耗时降低 `-22.25%`（29 条变快、0 条变慢，几何平均比 `0.7715`）。
+- **IMDB 双留出集实库终评**（`.runtime/wsp-card/queryformer-imdb-r1/queryformer_imdb_report.json` 与 `queryformer_imdb_strict_budget_check.json`，14,161 条只读 `EXPLAIN` 均值 `0.291 ms/条`，5,744 条防泄露训练查询）：
+  - 冻结基线在 IMDB 本身精度较高（200 保护集 `Q50=1.268`，`imdb_longtail_holdout` `rtQ50=1.25, PE90=1.044, PE99=1.993`）；开启严格保护集预算门控（`allow_budget_relaxation=False`）后，自动定标选中高阻尼零空间补丁（`59.1 KB`，`lam_rel=1e-5, mu_rel=0.2, golden_rms_diff=0.01387`），实现 200 条保护集 `0/200` 计划变化与 `0/200` 退化（`r50=1.0041`），`imdb_longtail_holdout` `PE90: 1.044 -> 1.023, Imp=2 / Reg=0, Cost=-0.18%`，全新 `imdb_fresh_150` `sqQ99: 509.8 -> 445.1, rtQ99: 153.4 -> 143.6, Reg=0`（对比放宽预算分支引发的 `1/200` 保护集退化，实证严格预算门控的必要性）。
+- **全量回归与资产核验**：`PYTHONPATH=. pytest -q tests/test_wsp_*.py` 通过 `705 passed in 200.01s`；官方 `model_params.pth` SHA-256 保持 `4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92`；项目内 PG 13.1 实例均停机（`status=3`）。
+
 ## 项目文件整理、代码整合与 DistJoin 接入归档（2026-12-07）
 
 - **模块拆分与公共层收敛**：

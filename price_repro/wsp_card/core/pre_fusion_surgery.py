@@ -1250,12 +1250,312 @@ def default_price_route_and_unfold_config() -> RouteAndUnfoldConfig:
     )
 
 
+@dataclass(frozen=True)
+class AutoCalibrateConfig:
+    """Model-agnostic zero-backprop auto-calibration settings for any Tier-1 whitebox adapter.
+
+    Selects surgical layer stack and soft-nullspace damping purely through ``BaseCardAdapter``
+    using an internal source-grouped split of ``support`` + offline Golden perturbation budgets
+    (never accesses external validation or holdout splits).
+    """
+
+    max_pre_layers: int = 2
+    val_fraction: float = 0.20
+    lam_grid: tuple[float, ...] = (1e-5, 1e-4)
+    mu_grid: tuple[float, ...] = (0.015, 0.06, 0.20)
+    deadzone_grid: tuple[float, ...] = (0.5, 0.8)
+    pure_golden_options: tuple[bool, ...] = (True, False)
+    anchor_weight: float = 4.0
+    residual_clamp: float = 5.0
+    max_golden_rms: float = 0.025
+    max_golden_p99_diff: float = 0.08
+    max_clean_drift: float = 0.05
+    min_calibration_score: float = 0.02
+    allow_budget_relaxation: bool = False
+    max_rank: int = 16
+    max_per_sign: int = 2500
+    golden_eval_limit: int = 2000
+    seed: int = 42
+
+
+def _predict_log_cards(adapter: BaseCardAdapter, examples: Sequence, batch_size: int) -> np.ndarray:
+    if not examples:
+        return np.empty(0, dtype=np.float64)
+    chunks = []
+    for batch in _batches(examples, batch_size):
+        preds, _ = adapter.forward_with_hooks(batch, ())
+        chunks.append(np.asarray(preds, dtype=np.float64))
+    return np.concatenate(chunks, axis=0)
+
+
+def _row_group_key(row, idx: int) -> str:
+    rec = getattr(row, "record", None)
+    if rec is not None:
+        for attr in ("root_sql_id", "parent_query_id"):
+            val = getattr(rec, attr, None)
+            if val is not None:
+                return str(val)
+    sid = getattr(row, "statement_id", None)
+    if sid is not None:
+        return str(sid)
+    return f"row_{idx}"
+
+
+def _auto_select_layer_stack(adapter: BaseCardAdapter, max_pre_layers: int) -> tuple[str, ...]:
+    """Automatically choose up to ``max_pre_layers`` penultimate diagnostic layers + readout head."""
+    targets = adapter.get_surgical_targets()
+    if not targets:
+        raise ValueError("adapter exposes no surgical target linear layers")
+    head = adapter.default_head_layer()
+    names = list(targets.keys())
+    if head not in targets:
+        head = names[-1]
+    diag_set = {n for n in adapter.default_diagnostic_layers() if n in targets and n != head}
+    diag_ordered = [n for n in names if n in diag_set]
+    pre = diag_ordered if diag_ordered else [n for n in names if n != head]
+    chosen_pre = pre[-max(0, int(max_pre_layers)):] if max_pre_layers > 0 else []
+    return tuple(chosen_pre) + (head,)
+
+
+@torch.no_grad()
+def auto_calibrate_pre_fusion(
+    adapter: BaseCardAdapter,
+    rows: Sequence,
+    golden_examples: Sequence,
+    golden_occurrences: Sequence[float | int],
+    *,
+    config: AutoCalibrateConfig | None = None,
+    batch_size: int = 128,
+    golden_extra_weights: float = 2.0,
+) -> tuple[dict[str, Tensor], dict]:
+    """Model-agnostic zero-backprop auto-calibration and final fit for any ``BaseCardAdapter``.
+
+    Zero model-specific branches: discovers linear layers via ``BaseCardAdapter``, splits
+    ``support`` internally by parent query source, scans compact soft-nullspace damping &
+    deadzone presets under strict offline Golden log-perturbation budgets, and refits the
+    winning universal schedule on full ``support``.
+    """
+    cfg = config or AutoCalibrateConfig()
+    if not rows:
+        raise InsufficientFitError("support split is empty for auto-calibration")
+
+    targets = adapter.get_surgical_targets()
+    head_layer = adapter.default_head_layer()
+    layer_stack = _auto_select_layer_stack(adapter, cfg.max_pre_layers)
+
+    # Source-grouped 80/20 internal calibration split strictly within support
+    groups: dict[str, list[int]] = {}
+    for idx, row in enumerate(rows):
+        groups.setdefault(_row_group_key(row, idx), []).append(idx)
+    rng = np.random.default_rng(cfg.seed)
+    group_keys = sorted(groups.keys())
+    if len(group_keys) >= 5:
+        perm = rng.permutation(len(group_keys))
+        n_val_g = max(1, int(round(len(group_keys) * cfg.val_fraction)))
+        val_g = {group_keys[int(i)] for i in perm[:n_val_g]}
+        cal_train = [rows[i] for g, idxs in groups.items() if g not in val_g for i in idxs]
+        cal_val = [rows[i] for g, idxs in groups.items() if g in val_g for i in idxs]
+    else:
+        perm = rng.permutation(len(rows))
+        n_val = max(1, int(round(len(rows) * cfg.val_fraction)))
+        val_set = set(int(i) for i in perm[:n_val])
+        cal_train = [rows[i] for i in range(len(rows)) if i not in val_set]
+        cal_val = [rows[i] for i in range(len(rows)) if i in val_set]
+    if not cal_train or not cal_val:
+        cal_train = list(rows)
+        cal_val = list(rows)
+
+    val_examples = [r.example for r in cal_val]
+    val_true_logs = np.log(np.maximum(1.0, np.asarray([_row_truth(r) for r in cal_val], dtype=np.float64)))
+    val_base_logs = _predict_log_cards(adapter, val_examples, batch_size)
+    val_base_abs = np.abs(val_base_logs - val_true_logs)
+    tail_mask = val_base_abs >= 1.0
+    clean_mask = val_base_abs < 0.5
+    base_p99 = float(np.percentile(val_base_abs, 99))
+    base_tail_mae = float(np.mean(val_base_abs[tail_mask])) if np.any(tail_mask) else float(np.mean(val_base_abs))
+    base_clean_mae = float(np.mean(val_base_abs[clean_mask])) if np.any(clean_mask) else 0.0
+
+    # Deterministic Golden audit sample for fast perturbation budgeting
+    n_gd = len(golden_examples)
+    if n_gd > cfg.golden_eval_limit:
+        gd_idx = np.sort(rng.choice(n_gd, size=cfg.golden_eval_limit, replace=False))
+        gd_eval_ex = [golden_examples[int(i)] for i in gd_idx]
+    else:
+        gd_eval_ex = list(golden_examples)
+    gd_base_logs = _predict_log_cards(adapter, gd_eval_ex, batch_size)
+
+    def _build_stages(lam_rel: float, mu_rel: float, deadzone: float, pure_golden: bool) -> tuple[PreFusionStageConfig, ...]:
+        out_stages = []
+        for lname in layer_stack:
+            mod = targets[lname]
+            rank = max(1, min(cfg.max_rank, int(mod.weight.shape[0]), int(mod.weight.shape[1])))
+            out_stages.append(
+                PreFusionStageConfig(
+                    layer=lname,
+                    rank=rank,
+                    lam_rel=float(lam_rel),
+                    mu_rel=float(mu_rel),
+                    anchor_weight=float(cfg.anchor_weight),
+                    error_threshold=float(deadzone),
+                    deadzone_threshold=float(deadzone),
+                    clean_threshold=float(deadzone),
+                    low_error_c0_weight=0.0 if pure_golden else 1.0,
+                    residual_clamp=float(cfg.residual_clamp),
+                    width_weight_power=0.5,
+                    tail_weight_beta=1.0,
+                    tail_weight_tau=1.2,
+                    use_soft_nullspace=True,
+                    depth_matched_c0=not pure_golden,
+                    max_per_sign=cfg.max_per_sign,
+                    seed=cfg.seed,
+                )
+            )
+        return tuple(out_stages)
+
+    # Compact universal candidate grid
+    grid: list[tuple[float, float, float, bool]] = []
+    for pure_gd in cfg.pure_golden_options:
+        for dz in cfg.deadzone_grid:
+            for mu_r in cfg.mu_grid:
+                grid.append((cfg.lam_grid[-1], mu_r, dz, pure_gd))
+    if len(cfg.lam_grid) > 1:
+        # Also include tighter spectral nullspace candidates on the middle/strong damping points
+        lam_tight = cfg.lam_grid[0]
+        for mu_r in cfg.mu_grid[1:]:
+            grid.append((lam_tight, mu_r, cfg.deadzone_grid[0], True))
+
+    trials: list[dict] = []
+    best_safe: tuple[float, tuple[PreFusionStageConfig, ...], dict] | None = None
+    best_fallback: tuple[float, float, tuple[PreFusionStageConfig, ...], dict] | None = None
+
+    for lam_r, mu_r, dz, pure_gd in grid:
+        stages = _build_stages(lam_r, mu_r, dz, pure_gd)
+        try:
+            cand_deltas, _ = fit_pre_fusion_sequential(
+                adapter,
+                cal_train,
+                golden_examples,
+                golden_occurrences,
+                stages,
+                head_layer=head_layer,
+                batch_size=batch_size,
+                golden_extra_weights=golden_extra_weights,
+            )
+        except InsufficientFitError:
+            trials.append({
+                "lam_rel": lam_r, "mu_rel": mu_r, "deadzone": dz, "pure_golden_c0": pure_gd,
+                "status": "insufficient_fit",
+            })
+            continue
+
+        try:
+            for lname, dw in cand_deltas.items():
+                adapter.apply_delta(lname, dw)
+            val_cand_logs = _predict_log_cards(adapter, val_examples, batch_size)
+            gd_cand_logs = _predict_log_cards(adapter, gd_eval_ex, batch_size)
+        except Exception as exc:
+            trials.append({
+                "lam_rel": lam_r, "mu_rel": mu_r, "deadzone": dz, "pure_golden_c0": pure_gd,
+                "status": f"eval_error:{type(exc).__name__}",
+            })
+            continue
+        finally:
+            adapter.rollback()
+
+        gd_diff = np.abs(gd_cand_logs - gd_base_logs)
+        gd_rms = float(np.sqrt(np.mean(gd_diff ** 2))) if len(gd_diff) else 0.0
+        gd_p99 = float(np.percentile(gd_diff, 99)) if len(gd_diff) else 0.0
+        gd_max = float(np.max(gd_diff)) if len(gd_diff) else 0.0
+
+        val_cand_abs = np.abs(val_cand_logs - val_true_logs)
+        cand_p99 = float(np.percentile(val_cand_abs, 99))
+        cand_tail_mae = float(np.mean(val_cand_abs[tail_mask])) if np.any(tail_mask) else float(np.mean(val_cand_abs))
+        cand_clean_mae = float(np.mean(val_cand_abs[clean_mask])) if np.any(clean_mask) else 0.0
+
+        p99_gain = base_p99 - cand_p99
+        tail_gain = base_tail_mae - cand_tail_mae
+        clean_drift = max(0.0, cand_clean_mae - base_clean_mae)
+        score = 0.6 * p99_gain + 0.4 * tail_gain - 3.0 * clean_drift - 2.0 * gd_rms
+
+        within_budget = (
+            gd_rms <= cfg.max_golden_rms
+            and gd_p99 <= cfg.max_golden_p99_diff
+            and clean_drift <= cfg.max_clean_drift
+        )
+        rec = {
+            "lam_rel": lam_r,
+            "mu_rel": mu_r,
+            "deadzone": dz,
+            "pure_golden_c0": pure_gd,
+            "golden_rms_diff": round(gd_rms, 5),
+            "golden_p99_diff": round(gd_p99, 5),
+            "golden_max_diff": round(gd_max, 5),
+            "cal_val_p99_gain": round(p99_gain, 4),
+            "cal_val_tail_mae_gain": round(tail_gain, 4),
+            "cal_val_clean_drift": round(clean_drift, 4),
+            "score": round(score, 4),
+            "within_budget": bool(within_budget),
+        }
+        trials.append(rec)
+
+        if within_budget and score >= cfg.min_calibration_score:
+            if best_safe is None or score > best_safe[0]:
+                best_safe = (score, stages, rec)
+        elif cfg.allow_budget_relaxation and score >= cfg.min_calibration_score and clean_drift <= cfg.max_clean_drift * 2.0:
+            # Prefer smallest golden_rms_diff only when caller explicitly permits budget relaxation
+            if best_fallback is None or (gd_rms < best_fallback[0] - 1e-6) or (abs(gd_rms - best_fallback[0]) <= 1e-6 and score > best_fallback[1]):
+                best_fallback = (gd_rms, score, stages, rec)
+
+    if best_safe is not None:
+        chosen_stages = best_safe[1]
+        chosen_rec = best_safe[2]
+        relaxed = False
+    elif cfg.allow_budget_relaxation and best_fallback is not None:
+        chosen_stages = best_fallback[2]
+        chosen_rec = best_fallback[3]
+        relaxed = True
+    else:
+        return {}, {
+            "status": "abstained_no_safe_positive_candidate",
+            "layer_stack": list(layer_stack),
+            "relaxed_golden_budget": False,
+            "trials_evaluated": len(trials),
+            "trials": trials,
+        }
+
+    # Final closed-form refit on full support + Golden with winning universal configuration
+    final_deltas, final_metas = fit_pre_fusion_sequential(
+        adapter,
+        rows,
+        golden_examples,
+        golden_occurrences,
+        chosen_stages,
+        head_layer=head_layer,
+        batch_size=batch_size,
+        golden_extra_weights=golden_extra_weights,
+    )
+    return final_deltas, {
+        "status": "calibrated",
+        "layer_stack": list(layer_stack),
+        "relaxed_golden_budget": relaxed,
+        "selected_trial": chosen_rec,
+        "selected_stages": [asdict(st) for st in chosen_stages],
+        "cal_train_rows": len(cal_train),
+        "cal_val_rows": len(cal_val),
+        "trials_evaluated": len(trials),
+        "trials": trials,
+        "final_stage_metas": final_metas,
+    }
+
+
 __all__ = [
+    "AutoCalibrateConfig",
     "DEFAULT_HEAD_LAYER",
     "InsufficientFitError",
     "MAX_PATCH_BYTES",
     "PreFusionStageConfig",
     "RouteAndUnfoldConfig",
+    "auto_calibrate_pre_fusion",
     "capture_layer_state",
     "compute_plan_critical_weights",
     "default_alece_stages",
