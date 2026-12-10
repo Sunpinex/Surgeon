@@ -425,3 +425,105 @@ def test_auto_calibrate_abstains_on_strong_baseline_without_relaxation():
     assert rep["relaxed_golden_budget"] is False
 
 
+def test_queryformer_fast_cache_exact_equivalence_and_bottleneck_detector():
+    """Verify exact equivalence of fast suffix cache + eigendecomposition vs uncached path and generic bottleneck detection."""
+    from torch import nn
+    from wsp_card.core.pre_fusion_surgery import _detect_narrow_bottleneck_triple
+
+    # 1. Generic narrow-bottleneck triple detection (dimension-only, zero model hardcoding)
+    plain_targets = {
+        "fc1": nn.Linear(64, 64),
+        "fc2": nn.Linear(64, 32),
+        "head": nn.Linear(32, 1),
+    }
+    assert _detect_narrow_bottleneck_triple(plain_targets, ("fc1", "fc2", "head"), "head") is None
+
+    skip_targets = {
+        "up": nn.Linear(128, 128),
+        "route_1d": nn.Linear(128, 1),
+        "final_head": nn.Linear(256, 1),
+    }
+    assert _detect_narrow_bottleneck_triple(skip_targets, ("up", "route_1d", "final_head"), "final_head") == (
+        "up",
+        "route_1d",
+        "final_head",
+    )
+
+    # 2. Exact numerical equivalence of QueryFormer tail_forward_from_layer, forward_from_layer_input,
+    #    and auto_calibrate_pre_fusion(use_fast_cache=True vs False).
+    stats, samples = _make_synthetic_db()
+    rng = np.random.default_rng(77)
+    sup_sqls = [
+        f"SELECT COUNT(*) FROM t_a, t_b WHERE t_a.id = t_b.a_id AND t_a.c1 >= {int(rng.integers(600, 950))} AND t_b.c2 <= {int(rng.integers(50, 400))}"
+        for _ in range(50)
+    ]
+    gd_sqls = [
+        f"SELECT COUNT(*) FROM t_a, t_c WHERE t_a.id = t_c.a_id AND t_a.c1 <= {int(rng.integers(50, 350))} AND t_c.c3 >= {int(rng.integers(50, 900))}"
+        for _ in range(24)
+    ]
+    feat = QueryFormerFeatures.from_schema(stats, database="synth", sql_corpus=sup_sqls + gd_sqls, source_sha256="eq_test")
+    sup_ex = [feat.encode(s, build_logical_fallback_plan(parse_sql(s, stats.schema), stats), sample_tables=samples) for s in sup_sqls]
+    gd_ex = [feat.encode(s, build_logical_fallback_plan(parse_sql(s, stats.schema), stats), sample_tables=samples) for s in gd_sqls]
+
+    torch.manual_seed(17)
+    cfg = QueryFormerConfig(
+        **feat.vocab_sizes,
+        embed_size=16,
+        d_model=32,
+        num_heads=4,
+        d_ff=64,
+        num_layers=2,
+        pred_hid=32,
+        pred_mid=16,
+        log_max=18.0,
+        use_sigmoid_head=True,
+        encoding_id=feat.encoding_id,
+    )
+    adapter = QueryFormerAdapter(QueryFormer(cfg))
+
+    full_logs, full_caps = adapter.forward_with_hooks(sup_ex[:12], ("pred_fc1", "pred_fc2", "pred_out"))
+    suf_logs, suf_caps = adapter.forward_from_layer_input(
+        "pred_fc1", full_caps["pred_fc1"]["input"], ("pred_fc1", "pred_fc2", "pred_out")
+    )
+    assert float(np.max(np.abs(full_logs - suf_logs))) < 1e-6
+    for lname in ("pred_fc1", "pred_fc2", "pred_out"):
+        assert float(torch.max(torch.abs(full_caps[lname]["output"] - suf_caps[lname]["output"])).item()) < 1e-6
+        tail_logs = adapter.tail_forward_from_layer(lname, full_caps[lname]["output"]).cpu().numpy()
+        assert float(np.max(np.abs(full_logs - tail_logs))) < 1e-6
+
+    sup_base = adapter.predict_cardinalities(sup_ex)
+    gd_base = adapter.predict_cardinalities(gd_ex)
+    rows = []
+    for i in range(40):
+        q = parse_sql(sup_sqls[i], stats.schema)
+        true_c = float(min(np.expm1(16.0), sup_base[i] * np.exp(3.0)))
+        rec = make_subquery_record(f"s_{i}", f"p_{i}", q, true_cardinality=int(round(true_c)), aligned_feat_vec=sup_ex[i].aligned_feat_vec, model_input=sup_ex[i], database="synth")
+        rows.append(SimpleNamespace(example=sup_ex[i], record=rec, truth=true_c, table_count=2))
+    for i in range(16):
+        q = parse_sql(gd_sqls[i], stats.schema)
+        rec = make_subquery_record(f"c_{i}", f"pc_{i}", q, true_cardinality=int(round(gd_base[i])), aligned_feat_vec=gd_ex[i].aligned_feat_vec, model_input=gd_ex[i], database="synth")
+        rows.append(SimpleNamespace(example=gd_ex[i], record=rec, truth=float(gd_base[i]), table_count=2))
+
+    base_kw = dict(
+        mu_grid=(0.02, 0.08),
+        deadzone_grid=(0.5,),
+        pure_golden_options=(True,),
+        max_golden_rms=0.05,
+        max_golden_p99_diff=0.15,
+    )
+    d_fast, rep_fast = auto_calibrate_pre_fusion(
+        adapter, rows, gd_ex, [1.0] * len(gd_ex), config=AutoCalibrateConfig(use_fast_cache=True, **base_kw), batch_size=32
+    )
+    d_slow, rep_slow = auto_calibrate_pre_fusion(
+        adapter, rows, gd_ex, [1.0] * len(gd_ex), config=AutoCalibrateConfig(use_fast_cache=False, **base_kw), batch_size=32
+    )
+    assert rep_fast["used_suffix_cache"] is True
+    assert rep_slow["used_suffix_cache"] is False
+    assert rep_fast["status"] == rep_slow["status"] == "calibrated"
+    assert set(d_fast.keys()) == set(d_slow.keys())
+    for k in d_fast:
+        diff = float(torch.max(torch.abs(d_fast[k] - d_slow[k])).item())
+        assert diff < 1e-5, f"Layer {k} cached vs uncached delta mismatch: {diff}"
+
+
+

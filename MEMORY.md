@@ -1,5 +1,36 @@
 # Surgeon / WSP-Card 项目记忆
 
+## 五项核心优化与实库验证收据（2026-12-10，`matched-safety-pareto-r1` / `multiround-continual-r1` / `auto-cal-v2-r1`）
+
+1. **优化 1：同 0 退化安全线扫参对比（51 组真实 PG 13.1 V7 实测）**：
+   - 脚本 `price_repro/tools/wsp_eval_matched_safety.py`，收据 `.runtime/wsp-card/matched-safety-pareto-r1/matched_safety_report.json` 与 `matched_safety_pareto.csv`。
+   - 将 DDUp（6 档）、AlphaEdit（6 档）、LIMAO（5 档）收紧至严格满足 `0` 保护集退化且 `r50 <= 1.01` 后，WSP-Card 在 3 项基准的所有核心指标上全面第一：
+     - `MSCN @ TPC-DS (240)`：WSP-Card `-3.17% (Imp=13, rtQ99=5.6, PE99=1.224)` vs AlphaEdit `-2.30% (Imp=9)`、DDUp `-1.22% (Imp=5)`、LIMAO `-0.36% (Imp=1, +34.6 ms)`。
+     - `ALECE @ TPC-DS (240)`：WSP-Card `-8.13% (Imp=36, rtQ99=1.8, PE99=1.087)` vs AlphaEdit `-6.47% (Imp=25, rtQ99=5.3)`、DDUp `-6.32% (Imp=24, rtQ99=3.6)`、LIMAO `-0.20% (Imp=0, +19.5 ms)`。
+     - `PRICE @ IMDB (150)`：WSP-Card `-49.87% (Imp=14, rtQ99=1419.9, PE99=3.857)` vs DDUp `-18.30% (Imp=7, rtQ99=12459.6)`、AlphaEdit `-1.92% (Imp=1, rtQ99=18447.8)`、LIMAO `+0.00% (Imp=0, +68.1 ms)`。
+2. **优化 2：连续 4 轮顺序打补丁评测（3 架构 × 4 方法 × 4 轮 = 48 组真实 PG 13.1 V7 实测）**：
+   - 脚本 `price_repro/tools/wsp_eval_multiround.py`，收据 `.runtime/wsp-card/multiround-continual-r1/multiround_report.json` 与 `multiround_table.csv`。
+   - `WSP-Card` 静态合并保持体积恒定与 `+0.0 ms` 附加延迟：`ALECE` 4/4 轮 `0/500 (-8.10%)`，`QueryFormer` 4/4 轮 `0/500` 且 `Imp` 逐轮由 `29 -> 35 (-2.94% -> -3.52%)`，`MSCN` 仅 R2–R4 `1/500 (-3.56%)`；`AlphaEdit` 累计退化达 `107` 条（`MSCN 20->38/500, ALECE 81->69/500`，0/12 轮达标）；`LIMAO` 体积 3 倍膨胀（`99->296 KB / 196->585 KB`）、延迟升至 `+26.7–+51.3 ms`，且 `QueryFormer` R3–R4 改优从 `47` 掉至 `23`；`DDUp` 在 `MSCN`（`7->10/500`）与 `ALECE`（`6->9/500`）累积退化。
+3. **优化 3 & 4：自动定标 v2 零近似加速与通用窄瓶颈 Route-and-Unfold 回退**：
+   - 修改 `price_repro/wsp_card/adapters/base.py`（新增可选 `tail_forward_from_layer` / `forward_from_layer_input`）、`price_repro/wsp_card/adapters/queryformer_adapter.py`（精确 MLP 尾部/后缀前向）与 `price_repro/wsp_card/core/pre_fusion_surgery.py`（`_CachedEntryAdapter`、Stage-0 缓存、`eigh` 复用、通用维度窄瓶颈探测 `_detect_narrow_bottleneck_triple` 及严格预算 `Route-and-Unfold` 回退）。
+   - 实库收据 `.runtime/wsp-card/auto-cal-v2-r1/auto_cal_v2_report.json`（同一份 `AutoCalibrateConfig(allow_budget_relaxation=False)` 零硬编码通吃 4 大白盒架构，全部 `0` 保护集退化）：`QueryFormer 3-Layer` 拟合耗时从 `111.09 s` 降至 **`4.43 s`**（25.1 倍提速，实库结果逐位一致），`Pre3` 降至 **`42.21 s`**（`Imp=47/Reg=0/Cost=-4.35%, 0/500`）；`ALECE` `0/500 (-8.17%)`；`MSCN` `0/500 (-2.74%)`；`PRICE` 自动探测 `(linear, output, final_linear2)` 窄瓶颈并选中 `alpha_route=-3.5, mu_pre=0.35`，由弃权转为 `Imp=7/Reg=0, Cost=-0.41%, 0/500 · 0/200`，240/240 ABBA 净提速 `-0.70%`（7/7 降本查询全变快 `-31.55%`）。
+4. **优化 5：DistJoin 表述勘误与 4 张高清对比图表**：
+   - 明确记录：原论文 `DistJoin` 通过完整连接键分布保留跨表关联；本项目复现版 `distjoin_adapter.py` 采用 `num_buckets=256` 分桶近似，早期归因测出的 `64.4%` 残余误差主要源于 256 桶内近似，而对 `DistJoin` 走轨道 B 的核心原因在于其开源单表解耦结构缺乏共享跨表线性层、反向改单表会连累同条件老查询。
+   - 新增零依赖绘图脚本 `price_repro/tools/wsp_plot_comparison_figures.py`，输出 4 张矢量 SVG 与 2x 高清 PNG 至 `.runtime/wsp-card/four-methods-comparison-r1/figures/`；更新根目录 `四方法对比数据与大白话结论.md`。
+
+## DDUp / LIMAO / AlphaEdit / WSP-Card 四方法跨 5 基准对比收据（2026-12-08，`four-methods-comparison-r1`）
+
+- **代码变更（零修改 `wsp_card/` 核心引擎与历史收据）**：
+  - 扩展 `price_repro/tools/wsp_baselines.py`：实现忠实 `DDUp` 基线（`fit_ddup_baseline`，双样本 Kolmogorov-Smirnov 漂移检测 + 冻结教师知识蒸馏全参数回放微调）与 `LIMAO` 模块化基线（`LIMAOCompositionHead`、`LIMAOModularWrapper`、`fit_limao_modular_baseline`，严格冻结基座作为 0 号模块、高维隐藏层挂载 4 专家残差子网络及缩放点积注意力路由头，显式测量附加推理耗时）。
+  - 扩展 `price_repro/tests/test_wsp_baselines.py`（补齐 `DDUp` 与 `LIMAO` 契约单测），新增统一评测脚本 `price_repro/tools/wsp_eval_four_methods.py`。
+- **实测落盘收据**：`.runtime/wsp-card/four-methods-comparison-r1/four_methods_tpcds_report.json`（TPC-DS 4 架构 + 240/240 ABBA）与 `.runtime/wsp-card/four-methods-comparison-r1/four_methods_imdb_report.json`（IMDB 跨库 + 30s ABBA），对齐锁定 `AlphaEdit` 与 `WSP-Card` 历史终评（`stage4_final_matrix_report.json`、`queryformer_tpcds_report.json`、`part1_auto_cal_report.json`、`part2_baselines_abba_report.json`）。
+- **跨 5 大全新未曝光基准聚合对照（`PRICE / MSCN / ALECE / QueryFormer @ TPC-DS fresh 240` + `PRICE @ IMDB fresh 150`，严格保护集门限为同/跨域 0 退化且 `r50 <= 1.01`）**：
+  - `DDUp`（SIGMOD'23，全参蒸馏，`932 KB–41.8 MB`，`+0.0 ms`）：严格达标 `1/5`（仅 `QueryFormer`），累计保护集退化 `43` 条，累计改优/退化 `151 / 72`（净 `+79`），均值代价 `-14.75%`；在 `PRICE/TPC-DS` 上 240/240 ABBA 反向变慢 `+7.71%`，在 `QueryFormer/TPC-DS` 上因激进改计划导致 ABBA 仅 `-2.75%`（降本桶 `25 快 / 20 慢`），在 `PRICE/IMDB` 上 ABBA `-37.87%` 但保护集退化 `3/200 · 1/500`。
+  - `LIMAO`（PVLDB'25，模块化注意力路由，`164.5–325.5 KB`，附加推理延迟 `+8.3–+49.2 ms`）：严格达标 `1/5`（仅 `ALECE`，且 `Imp=0`），累计保护集退化 `13` 条，累计改优/退化 `60 / 25`（净 `+35`），均值代价 `-1.38%`；拟合最快（`0.89–2.91 s`）且在 `QueryFormer/TPC-DS` 上 ABBA 达 `-6.12%`（`43 快 / 0 慢`，但 `r50=1.0456` 超限），但在 `ALECE` 与 `PRICE/IMDB` 上 `Imp=0`、在 `PRICE/TPC-DS` 上 ABBA 变慢 `+3.81%`。
+  - `AlphaEdit`（ICLR'25 Oral，硬阈值 SVD 零空间，`26.7–115.6 KB`，`+0.0 ms`）：严格达标 `0/5`，累计保护集退化 `114` 条（`ALECE 57/500, MSCN 22/500, PRICE/TPC-DS 6/500+21/200, PRICE/IMDB 2/200+6/500, QF r50=1.0290`），累计改优/退化 `131 / 69`（净 `+62`），均值代价 `-13.23%`，在 `PRICE/TPC-DS` 上 ABBA 反向变慢 `+7.33%`。
+  - `WSP-Card Track A`（软零空间投影 + 死区门控，`34.8–115.6 KB`，`+0.0 ms`）：严格达标 `5/5`，累计保护集退化 `0` 条，累计改优/退化 `268 / 6`（净 `+262`；QueryFormer Pre3 为 `267 / 11`，净 `+256`），均值代价 `-15.38%`（Pre3 `-15.62%`），`PRICE/TPC-DS` ABBA `-21.18%`、`QueryFormer/TPC-DS` ABBA `-4.86% / -5.52%`、`PRICE/IMDB` ABBA `-62.53%`。
+- **回归与安全校验**：`PYTHONPATH=. pytest -q tests/test_wsp_*.py` 通过 `705 passed in 183.44s`；官方 `model_params.pth` SHA-256 为 `4f889c4df269d1bca5a50dadd83de7c801a607fe84228b6c21fb3371ae053f92`；PG 13.1 实例均停机（`ALL_PG_STOPPED_OK`）。
+
 ## 矩阵补强与通用性完整闭环收据（2026-12-08，`matrix-closure-r1`）
 
 新增统一补强评测脚本 `price_repro/tools/wsp_eval_matrix_closure.py`，升级 `_auto_select_layer_stack()` 统一依据 `BaseCardAdapter.default_diagnostic_layers()` 自动发现固定维线性层栈，完成三项核心闭环实测（历史收据零改动）：

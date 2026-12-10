@@ -31,6 +31,7 @@ from time import perf_counter
 from typing import Any
 
 import numpy as np
+from scipy.stats import ks_2samp
 import torch
 from torch import Tensor, nn
 
@@ -804,14 +805,337 @@ def apply_full_state_delta(model: nn.Module, state_delta: dict[str, Tensor]) -> 
     return snap
 
 
+def fit_ddup_baseline(
+    adapter: BaseCardAdapter,
+    sup_rows: Sequence[Any],
+    gd_examples: Sequence[Any],
+    gd_weights: Sequence[float | int] | None = None,
+    *,
+    steps: int = 120,
+    lr: float = 2e-4,
+    weight_decay: float = 1e-4,
+    alpha_kd: float = 0.70,
+    ood_error_threshold: float = 0.50,
+    ks_alpha: float = 0.05,
+    batch_size: int = 128,
+    seed: int = 20261206,
+) -> tuple[dict[str, Tensor], int, dict]:
+    """DDUp baseline (Kurmanji & Triantafillou, SIGMOD 2023): Detect, Distill and Update.
+
+    Two-stage OOD updating paradigm faithfully adapted for learned cardinality estimators:
+      1. **Detect**: Two-sample Kolmogorov-Smirnov test comparing incoming support error
+         distribution against the in-distribution reference baseline to trigger updates
+         only under statistically significant OOD shift (``p < ks_alpha``).
+      2. **Distill & Update**: Freezes the original model as Teacher ``f_T`` and updates
+         Student ``f_S`` via backpropagation with cosine annealing on the convex objective
+         ``(1 - alpha_kd) * L_new(f_S(x_ood), y_ood) + alpha_kd * L_KD(f_S(x_old), f_T(x_old))``
+         combining OOD supervision with replay-buffer knowledge distillation.
+    """
+    t0 = perf_counter()
+    bridge = make_bridge(adapter)
+    snap = _snapshot_state(bridge.model)
+
+    sup_ex = [r.example for r in sup_rows]
+    sup_truth = np.array([float(r.truth) for r in sup_rows], dtype=np.float64)
+    sup_y = bridge.target_tensor(sup_truth)
+    gd_probs = _normalize_weights(gd_weights, len(gd_examples))
+    gd_teacher = _compute_teacher_outputs(bridge, gd_examples)
+    sup_teacher = _compute_teacher_outputs(bridge, sup_ex)
+
+    # Stage 1: Statistical OOD Detection via two-sample KS test on residual magnitudes
+    sup_abs_err = torch.abs(sup_teacher - sup_y).detach().cpu().numpy()
+    id_ref = sup_abs_err[sup_abs_err < float(ood_error_threshold)]
+    if len(id_ref) < 10:
+        # Reference low-error half-normal baseline when all incoming rows are OOD
+        rng_ref = np.random.default_rng(seed)
+        id_ref = np.abs(rng_ref.normal(0.0, 0.25, size=max(64, len(sup_abs_err))))
+    # In scipy.stats.ks_2samp(x, y, alternative="less"), H1 is F_x(t) < F_y(t),
+    # i.e. x (incoming error distribution) is stochastically LARGER than y (in-distribution ref).
+    ks_res = ks_2samp(sup_abs_err, id_ref, alternative="less")
+    ks_stat = float(ks_res.statistic)
+    ks_pval = float(ks_res.pvalue)
+    ood_mask = sup_abs_err >= float(ood_error_threshold)
+    ood_frac = float(np.mean(ood_mask)) if len(ood_mask) else 0.0
+    ood_detected = bool(
+        ks_pval < float(ks_alpha)
+        and float(np.mean(sup_abs_err)) > float(np.mean(id_ref))
+        and ood_frac >= 0.05
+    )
+
+    if not ood_detected:
+        return {}, 0, {
+            "method": "ddup",
+            "ood_detected": False,
+            "ks_stat": round(ks_stat, 5),
+            "ks_p_value": ks_pval,
+            "ood_fraction": round(ood_frac, 4),
+            "alpha_kd": float(alpha_kd),
+            "uses_backprop": True,
+            "fit_s": round(perf_counter() - t0, 2),
+        }
+
+    # Prioritize OOD-detected subset (blended with full support for smooth manifold transition)
+    ood_indices = np.where(ood_mask)[0]
+    id_indices = np.where(~ood_mask)[0]
+    if len(ood_indices) < 8:
+        ood_indices = np.arange(len(sup_ex))
+
+    # Stage 2: Teacher-Student Knowledge Distillation + Replay Buffer Update
+    try:
+        bridge.model.eval()
+        trainable = []
+        for p in bridge.model.parameters():
+            if p.is_floating_point():
+                p.requires_grad_(True)
+                trainable.append(p)
+
+        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
+        rng = np.random.default_rng(seed)
+        with torch.enable_grad():
+            for _ in range(steps):
+                n_ood_b = min(batch_size, len(ood_indices))
+                si_ood = rng.choice(ood_indices, size=n_ood_b, replace=(len(ood_indices) < batch_size))
+                gi = rng.choice(len(gd_examples), size=min(batch_size, len(gd_examples)), replace=True, p=gd_probs)
+
+                opt.zero_grad(set_to_none=True)
+                sp_ood = bridge.forward_grad([sup_ex[int(i)] for i in si_ood])
+                loss_new = nn.functional.smooth_l1_loss(
+                    sp_ood, sup_y[torch.as_tensor(si_ood, device=bridge.device)], beta=0.5
+                )
+
+                gp = bridge.forward_grad([gd_examples[int(i)] for i in gi])
+                loss_kd = nn.functional.mse_loss(gp, gd_teacher[torch.as_tensor(gi, device=bridge.device)])
+                # Also distill on clean in-distribution support replay when present
+                if len(id_indices) >= 16:
+                    si_id = rng.choice(id_indices, size=min(batch_size // 2, len(id_indices)), replace=False)
+                    sp_id = bridge.forward_grad([sup_ex[int(i)] for i in si_id])
+                    loss_kd = 0.75 * loss_kd + 0.25 * nn.functional.mse_loss(
+                        sp_id, sup_teacher[torch.as_tensor(si_id, device=bridge.device)]
+                    )
+
+                loss = (1.0 - float(alpha_kd)) * loss_new + float(alpha_kd) * loss_kd
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable, 2.0)
+                opt.step()
+                sched.step()
+
+        state_delta: dict[str, Tensor] = {}
+        total_params = 0
+        for k, v in bridge.model.state_dict().items():
+            if v.is_floating_point():
+                state_delta[k] = v.detach().cpu().float() - snap[k].float()
+                total_params += int(v.numel())
+        full_bytes = total_params * 4
+    finally:
+        _restore_state(bridge.model, snap)
+
+    return state_delta, full_bytes, {
+        "method": "ddup",
+        "ood_detected": True,
+        "ks_stat": round(ks_stat, 5),
+        "ks_p_value": ks_pval,
+        "ood_fraction": round(ood_frac, 4),
+        "alpha_kd": float(alpha_kd),
+        "trainable_params": total_params,
+        "steps": steps,
+        "lr": lr,
+        "uses_backprop": True,
+        "fit_s": round(perf_counter() - t0, 2),
+    }
+
+
+class LIMAOCompositionHead(nn.Module):
+    """Attention-based modular composition network (LIMAO, PVLDB 2025).
+
+    Composes Module 0 (the frozen base estimator with zero residual) and ``M`` newly
+    spawned specialist sub-networks via scaled dot-product attention over query features.
+    """
+
+    def __init__(self, in_dim: int, num_modules: int = 4, module_hidden: int = 64, attn_dim: int = 64):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.num_modules = int(num_modules)
+        self.attn_dim = int(attn_dim)
+        self.in_norm = nn.LayerNorm(self.in_dim)
+
+        # Scaled dot-product attention router across (base module 0 + M specialist modules)
+        self.query_proj = nn.Linear(self.in_dim, self.attn_dim)
+        self.module_keys = nn.Parameter(torch.randn(self.num_modules + 1, self.attn_dim) * 0.05)
+
+        # M independent modular sub-networks predicting specialized log-cardinality corrections
+        self.modules_list = nn.ModuleList()
+        for _ in range(self.num_modules):
+            fc1 = nn.Linear(self.in_dim, module_hidden)
+            fc2 = nn.Linear(module_hidden, 1)
+            nn.init.zeros_(fc2.weight)
+            nn.init.zeros_(fc2.bias)
+            self.modules_list.append(nn.Sequential(fc1, nn.GELU(), fc2))
+
+    def forward(self, h: Tensor) -> tuple[Tensor, Tensor]:
+        """Return ``(composed_log_delta, attention_weights)``."""
+        hn = self.in_norm(h)
+        q = self.query_proj(hn)                                       # (B, attn_dim)
+        logits = (q @ self.module_keys.T) / math.sqrt(self.attn_dim)  # (B, M+1)
+        weights = torch.softmax(logits, dim=-1)                       # (B, M+1)
+
+        # Module 0 is the frozen base estimator (0 residual delta); modules 1..M are specialists
+        zero_base = torch.zeros((hn.shape[0], 1), dtype=hn.dtype, device=hn.device)
+        spec_outs = [mod(hn) for mod in self.modules_list]
+        all_deltas = torch.cat([zero_base, *spec_outs], dim=-1)       # (B, M+1)
+        composed = torch.sum(weights * all_deltas, dim=-1)            # (B,)
+        return composed, weights
+
+
+class LIMAOModularWrapper:
+    """Runtime wrapper composing a frozen BaseCardAdapter with LIMAO attention modules."""
+
+    def __init__(
+        self,
+        adapter: BaseCardAdapter,
+        head: LIMAOCompositionHead,
+        feature_layer: str,
+        *,
+        clamp_delta: float = 8.0,
+    ):
+        self.adapter = adapter
+        self.head = head.eval()
+        self.feature_layer = str(feature_layer)
+        self.clamp_delta = float(clamp_delta)
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.head.parameters()).device
+
+    @torch.no_grad()
+    def predict_cardinalities(self, batch: Sequence[Any]) -> np.ndarray:
+        base_log, caps = self.adapter.forward_with_hooks(batch, (self.feature_layer,))
+        feat = caps[self.feature_layer]["output"]
+        if feat.ndim == 3:
+            feat = feat[:, 0]
+        feat = feat.to(device=self.device, dtype=torch.float32)
+        delta_t, _ = self.head(feat)
+        delta_np = np.clip(delta_t.detach().cpu().numpy().astype(np.float64), -self.clamp_delta, self.clamp_delta)
+        log_pred = np.clip(np.asarray(base_log, dtype=np.float64) + delta_np, 0.0, 35.0)
+        return np.maximum(1.0, np.exp(log_pred))
+
+
+def fit_limao_modular_baseline(
+    adapter: BaseCardAdapter,
+    sup_rows: Sequence[Any],
+    gd_examples: Sequence[Any],
+    gd_weights: Sequence[float | int] | None = None,
+    *,
+    feature_layer: str | None = None,
+    num_modules: int = 4,
+    module_hidden: int = 64,
+    attn_dim: int = 64,
+    steps: int = 180,
+    lr: float = 2e-3,
+    weight_decay: float = 1e-4,
+    replay_weight: float = 3.0,
+    base_gate_reg: float = 0.15,
+    batch_size: int = 128,
+    seed: int = 20261206,
+) -> tuple[LIMAOModularWrapper, int, dict]:
+    """LIMAO modular lifelong learning baseline (Zhang, Xie & Sabek, PVLDB 2025).
+
+    Strictly freezes the original cardinality estimator as Module 0, spawns ``num_modules``
+    specialist sub-networks over the penultimate fixed-dimension bottleneck, and trains an
+    attention-based modular composition router using experience replay (support + Golden).
+    """
+    t0 = perf_counter()
+    targets = adapter.get_surgical_targets()
+    head_layer = adapter.default_head_layer()
+    if feature_layer is None:
+        diag = [n for n in adapter.default_diagnostic_layers() if n in targets and n != head_layer]
+        pre = diag if diag else [n for n in targets if n != head_layer]
+        high_dim_pre = [n for n in pre if int(targets[n].weight.shape[0]) >= 8]
+        chosen_pool = high_dim_pre if high_dim_pre else pre
+        feature_layer = chosen_pool[-1] if chosen_pool else head_layer
+
+    device = targets[head_layer].weight.device
+    sup_ex = [r.example for r in sup_rows]
+    sup_truth = np.array([float(r.truth) for r in sup_rows], dtype=np.float64)
+    sup_true_log = np.log(np.maximum(1.0, sup_truth))
+
+    # Extract frozen base features & log-cardinalities once (strictly frozen backbone!)
+    sup_state = capture_layer_state(adapter, sup_ex, (feature_layer,), head_layer=head_layer, batch_size=batch_size)
+    sup_h = sup_state[feature_layer]["output"].to(device=device, dtype=torch.float32)
+    sup_base_log = np.asarray(sup_state["_log_pred"], dtype=np.float64)
+    sup_res_y = torch.as_tensor(np.clip(sup_true_log - sup_base_log, -8.0, 8.0), dtype=torch.float32, device=device)
+
+    gd_state = capture_layer_state(adapter, gd_examples, (feature_layer,), head_layer=head_layer, batch_size=batch_size)
+    gd_h = gd_state[feature_layer]["output"].to(device=device, dtype=torch.float32)
+    gd_probs = _normalize_weights(gd_weights, len(gd_examples))
+
+    torch.manual_seed(seed)
+    comp_head = LIMAOCompositionHead(
+        in_dim=int(sup_h.shape[1]),
+        num_modules=num_modules,
+        module_hidden=module_hidden,
+        attn_dim=attn_dim,
+    ).to(device)
+    comp_head.train()
+
+    opt = torch.optim.AdamW(comp_head.parameters(), lr=lr, weight_decay=weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.05)
+    rng = np.random.default_rng(seed)
+
+    with torch.enable_grad():
+        for _ in range(steps):
+            si = rng.choice(len(sup_ex), size=min(batch_size, len(sup_ex)), replace=False)
+            gi = rng.choice(len(gd_examples), size=min(batch_size, len(gd_examples)), replace=True, p=gd_probs)
+            si_t = torch.as_tensor(si, dtype=torch.long, device=device)
+            gi_t = torch.as_tensor(gi, dtype=torch.long, device=device)
+
+            opt.zero_grad(set_to_none=True)
+            pred_s, _ws = comp_head(sup_h[si_t])
+            loss_new = nn.functional.smooth_l1_loss(pred_s, sup_res_y[si_t], beta=0.5)
+
+            pred_g, wg = comp_head(gd_h[gi_t])
+            loss_replay = nn.functional.mse_loss(pred_g, torch.zeros_like(pred_g))
+            # Encourage attention router to preserve base Module 0 on historical replay queries
+            loss_gate = torch.mean(-torch.log(torch.clamp(wg[:, 0], min=1e-6)))
+            loss = loss_new + float(replay_weight) * loss_replay + float(base_gate_reg) * loss_gate
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(comp_head.parameters(), 5.0)
+            opt.step()
+            sched.step()
+
+    comp_head.eval().requires_grad_(False)
+    module_params = int(sum(p.numel() for p in comp_head.parameters()))
+    module_bytes = module_params * 4
+    wrapper = LIMAOModularWrapper(adapter, comp_head, feature_layer)
+    return wrapper, module_bytes, {
+        "method": "limao_modular",
+        "feature_layer": feature_layer,
+        "num_modules": int(num_modules),
+        "module_hidden": int(module_hidden),
+        "attn_dim": int(attn_dim),
+        "module_params": module_params,
+        "module_bytes": module_bytes,
+        "steps": steps,
+        "lr": lr,
+        "replay_weight": float(replay_weight),
+        "uses_backprop": True,
+        "adds_runtime_module": True,
+        "fit_s": round(perf_counter() - t0, 2),
+    }
+
+
 __all__ = [
     "DifferentiableBridge",
+    "LIMAOCompositionHead",
+    "LIMAOModularWrapper",
     "apply_full_state_delta",
     "fit_adam_nscl_ogd_baseline",
     "fit_adamw_matched_baseline",
     "fit_alphaedit_style_baseline",
+    "fit_ddup_baseline",
     "fit_ewc_lwf_baseline",
     "fit_full_ft_lwf_baseline",
+    "fit_limao_modular_baseline",
     "fit_lora_matched_baseline",
     "make_bridge",
 ]

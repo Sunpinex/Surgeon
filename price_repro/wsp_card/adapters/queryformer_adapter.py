@@ -420,6 +420,81 @@ class QueryFormerAdapter(BaseCardAdapter):
         return np.clip(np.log1p(np.maximum(0.0, np.asarray(truth_cards, dtype=np.float64))), 0.0, self.model.log_max)
 
     @torch.no_grad()
+    def tail_forward_from_layer(
+        self,
+        layer_name: str,
+        layer_output: Tensor,
+        *,
+        target_layer: str | None = None,
+    ) -> Tensor | None:
+        """Exact readout-head forward from ``pred_fc1`` / ``pred_fc2`` / ``pred_out`` outputs."""
+        if layer_name not in ("pred_fc1", "pred_fc2", "pred_out"):
+            return None
+        if target_layer is not None and target_layer != "pred_out":
+            return None
+        dtype = self.model.pred_out.weight.dtype
+        x = layer_output.detach().to(device=self.device, dtype=dtype)
+        if layer_name == "pred_fc1":
+            z = self.model.pred_act1(x)
+            z = self.model.pred_act2(self.model.pred_fc2(z))
+            raw_lin = self.model.pred_out(z).squeeze(-1)
+        elif layer_name == "pred_fc2":
+            z = self.model.pred_act2(x)
+            raw_lin = self.model.pred_out(z).squeeze(-1)
+        else:
+            raw_lin = x.squeeze(-1)
+        if target_layer == "pred_out":
+            return raw_lin.detach().double()
+        raw_log1p = torch.sigmoid(raw_lin) * self.model.log_max if self.model.config.use_sigmoid_head else raw_lin
+        clipped = torch.clamp(raw_log1p.double(), 0.0, float(self.model.log_max))
+        cards = torch.clamp(torch.expm1(clipped), min=1.0)
+        return torch.log(cards)
+
+    @torch.no_grad()
+    def forward_from_layer_input(
+        self,
+        first_layer: str,
+        first_input: Tensor,
+        capture_layers: Sequence[str] = (),
+    ) -> tuple[np.ndarray, dict[str, LayerCapture]] | None:
+        """Exact readout-MLP forward starting from cached ``pred_fc1`` / ``pred_fc2`` / ``pred_out`` inputs."""
+        order = ("pred_fc1", "pred_fc2", "pred_out")
+        if first_layer not in order:
+            return None
+        start_idx = order.index(first_layer)
+        valid_cap = set(order[start_idx:])
+        if not set(capture_layers) <= valid_cap:
+            return None
+
+        dtype = self.model.pred_out.weight.dtype
+        x = first_input.detach().to(device=self.device, dtype=dtype)
+        row_mask = torch.ones(x.shape[0], dtype=torch.bool, device=self.device)
+        captures: dict[str, LayerCapture] = {}
+        cap_set = set(capture_layers)
+
+        cur = x
+        if start_idx <= 0:
+            out1 = self.model.pred_fc1(cur)
+            if "pred_fc1" in cap_set:
+                captures["pred_fc1"] = {"input": cur.detach().clone(), "output": out1.detach().clone(), "valid_mask": row_mask.clone()}
+            cur = self.model.pred_act1(out1)
+        if start_idx <= 1:
+            out2 = self.model.pred_fc2(cur)
+            if "pred_fc2" in cap_set:
+                captures["pred_fc2"] = {"input": cur.detach().clone(), "output": out2.detach().clone(), "valid_mask": row_mask.clone()}
+            cur = self.model.pred_act2(out2)
+        out3 = self.model.pred_out(cur)
+        if "pred_out" in cap_set:
+            captures["pred_out"] = {"input": cur.detach().clone(), "output": out3.detach().clone(), "valid_mask": row_mask.clone()}
+
+        raw = out3.squeeze(-1)
+        if self.model.config.use_sigmoid_head:
+            raw = torch.sigmoid(raw) * self.model.log_max
+        raw_np = raw.detach().cpu().double().numpy()
+        cards = _decode_cardinalities(raw_np, self.model.log_max)
+        return np.log(np.maximum(1.0, cards)), captures
+
+    @torch.no_grad()
     def forward_with_hooks(
         self,
         batch: Sequence[QueryFormerExample],

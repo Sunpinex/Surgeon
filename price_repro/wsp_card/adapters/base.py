@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any, TypedDict
 
 import numpy as np
+import torch
 from torch import Tensor, nn
 
 
@@ -93,6 +94,38 @@ class BaseCardAdapter(ABC):
         Return ``None`` when ``head_layer`` feeds a nonlinear readout (e.g., sigmoid
         or Monte Carlo sampling), in which case the engine automatically uses
         two-sided finite-difference probing through ``forward_with_hooks``.
+        """
+        return None
+
+    @torch.no_grad()
+    def tail_forward_from_layer(
+        self,
+        layer_name: str,
+        layer_output: Tensor,
+        *,
+        target_layer: str | None = None,
+    ) -> Tensor | None:
+        """Optional exact post-layer forward pass bypassing frozen upstream encoders.
+
+        Returns ``shape (B,)`` float64 scores matching either ``forward_with_hooks`` log
+        cardinalities (when ``target_layer is None``) or ``target_layer`` scalar output
+        ``output[:, 0]`` (when ``target_layer`` is given), or ``None`` when downstream
+        computation depends on skip connections or upstream context.
+        """
+        return None
+
+    @torch.no_grad()
+    def forward_from_layer_input(
+        self,
+        first_layer: str,
+        first_input: Tensor,
+        capture_layers: Sequence[str] = (),
+    ) -> tuple[np.ndarray, dict[str, LayerCapture]] | None:
+        """Optional exact suffix forward pass starting from cached ``first_layer`` inputs.
+
+        Returns ``(log_cardinalities, captures)`` matching ``forward_with_hooks`` whenever
+        the sub-graph from ``first_layer`` to output is self-contained (no external skip
+        inputs), or ``None`` to fall back cleanly to full ``forward_with_hooks``.
         """
         return None
 

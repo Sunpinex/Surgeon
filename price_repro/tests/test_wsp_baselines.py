@@ -17,8 +17,10 @@ from tools.wsp_baselines import (
     fit_adam_nscl_ogd_baseline,
     fit_adamw_matched_baseline,
     fit_alphaedit_style_baseline,
+    fit_ddup_baseline,
     fit_ewc_lwf_baseline,
     fit_full_ft_lwf_baseline,
+    fit_limao_modular_baseline,
     fit_lora_matched_baseline,
 )
 from wsp_card.adapters.mscn_adapter import MSCNAdapter
@@ -98,6 +100,31 @@ def test_all_six_baselines_on_alece_preserve_clean_weights_and_reduce_error():
     _assert_state_identical(adapter.model, clean_snap)
     assert after_full_mae < base_mae
 
+    # DDUp (SIGMOD 2023): OOD KS detection + teacher-student distillation update
+    ddup_delta, ddup_bytes, ddup_meta = fit_ddup_baseline(
+        adapter, rows, gd_ex, gd_w, steps=35, lr=5e-4, alpha_kd=0.70
+    )
+    _assert_state_identical(adapter.model, clean_snap)
+    assert ddup_meta["ood_detected"] is True
+    assert ddup_bytes > 100_000 and ddup_meta["uses_backprop"] is True
+    snap3 = apply_full_state_delta(adapter.model, ddup_delta)
+    after_ddup_lp, _ = adapter.forward_with_hooks(bad_ex, ())
+    after_ddup_mae = float(np.mean(np.abs(after_ddup_lp - np.log(np.maximum(1.0, bad_truth)))))
+    _restore_state(adapter.model, snap3)
+    _assert_state_identical(adapter.model, clean_snap)
+    assert after_ddup_mae < base_mae
+
+    # LIMAO (PVLDB 2025): frozen backbone + modular attention composition + replay
+    limao_wrap, limao_bytes, limao_meta = fit_limao_modular_baseline(
+        adapter, rows, gd_ex, gd_w, steps=80, lr=3e-3, num_modules=4
+    )
+    _assert_state_identical(adapter.model, clean_snap)
+    assert limao_bytes > 0 and limao_meta["adds_runtime_module"] is True
+    after_limao_cards = limao_wrap.predict_cardinalities(bad_ex)
+    after_limao_mae = float(np.mean(np.abs(np.log(np.maximum(1.0, after_limao_cards)) - np.log(np.maximum(1.0, bad_truth)))))
+    _assert_state_identical(adapter.model, clean_snap)
+    assert after_limao_mae < base_mae
+
 
 def test_baselines_run_cleanly_on_mscn_adapter():
     torch.manual_seed(7)
@@ -138,3 +165,13 @@ def test_baselines_run_cleanly_on_mscn_adapter():
     state_delta, full_bytes, _meta = fit_full_ft_lwf_baseline(adapter, rows, gd_ex, steps=15)
     _assert_state_identical(adapter.model, clean_snap)
     assert full_bytes > 0 and state_delta
+
+    ddup_delta, ddup_bytes, ddup_meta = fit_ddup_baseline(adapter, rows, gd_ex, steps=15)
+    _assert_state_identical(adapter.model, clean_snap)
+    assert ddup_meta["ood_detected"] is True and ddup_bytes > 0 and ddup_delta
+
+    limao_wrap, limao_bytes, limao_meta = fit_limao_modular_baseline(adapter, rows, gd_ex, steps=20)
+    _assert_state_identical(adapter.model, clean_snap)
+    assert limao_bytes > 0 and limao_meta["feature_layer"] == "hidden_layer"
+    preds_l = limao_wrap.predict_cardinalities(gd_ex)
+    assert preds_l.shape == (len(gd_ex),) and np.all(np.isfinite(preds_l))
