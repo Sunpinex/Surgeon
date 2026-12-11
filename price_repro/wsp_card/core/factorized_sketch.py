@@ -85,6 +85,33 @@ class FactorizedSketchConfig:
     use_soft_nullspace: bool = True
     golden_weight_floor: float = 1e-6
 
+    @classmethod
+    def for_risk_profile(cls, profile: str = "strict", **overrides) -> "FactorizedSketchConfig":
+        """Construct a named Track-B risk-budget preset (``strict`` | ``balanced`` | ``aggressive``)."""
+        key = str(profile).strip().lower()
+        if key == "strict":
+            base: dict[str, Any] = {}
+        elif key == "balanced":
+            base = dict(
+                lam_rel=5e-3,
+                mu_rel=0.35,
+                deadzone_threshold=0.70,
+                anchor_weight=1.5,
+                output_deadzone=0.55,
+            )
+        elif key == "aggressive":
+            base = dict(
+                lam_rel=2e-2,
+                mu_rel=0.12,
+                deadzone_threshold=0.45,
+                anchor_weight=0.8,
+                output_deadzone=0.30,
+            )
+        else:
+            raise ValueError(f"Unsupported risk profile {profile!r}; expected 'strict', 'balanced', or 'aggressive'")
+        base.update(overrides)
+        return cls(**base)
+
 
 @dataclass(frozen=True)
 class FactorizedSoftNullspaceSketch:

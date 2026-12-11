@@ -65,6 +65,7 @@ class PreFusionStageConfig:
     # Universal Stage-1 near-tie jitter suppression: deadzone + low-error normal protection in C0
     deadzone_threshold: float = 0.0
     low_error_c0_weight: float = 1.0
+    decouple_clean_threshold: bool = False
 
 
 def default_price_plan_critical_stages() -> tuple[PreFusionStageConfig, ...]:
@@ -535,7 +536,11 @@ def fit_pre_fusion_stage(
         raise ValueError("sign_filter must be None, 'over', or 'under'")
 
     effective_err_th = max(float(config.error_threshold), float(config.deadzone_threshold))
-    effective_clean_th = max(float(config.clean_threshold), float(config.deadzone_threshold))
+    effective_clean_th = (
+        float(config.clean_threshold)
+        if config.decouple_clean_threshold
+        else max(float(config.clean_threshold), float(config.deadzone_threshold))
+    )
 
     over_idx = (
         np.where(eligible_bad_mask & (residuals > effective_err_th))[0]
@@ -829,6 +834,21 @@ def reconstruct_lowrank_deltas(payload: dict) -> dict[str, Tensor]:
         layer: spec["left"].double() @ spec["right"].double()
         for layer, spec in payload["layers"].items()
     }
+
+
+def _compress_deltas_lowrank(deltas: dict[str, Tensor], *, max_rank: int = 16) -> dict[str, Tensor]:
+    """Project dense layer deltas through the exact float32 rank-``max_rank`` deployment path."""
+    if not deltas:
+        return {}
+    out: dict[str, Tensor] = {}
+    for layer_name, delta in deltas.items():
+        u, singular, vh = torch.linalg.svd(delta.detach().cpu().double(), full_matrices=False)
+        tol = float(singular[0]) * 1e-6 if len(singular) and float(singular[0]) > 0 else 0.0
+        rank = max(1, min(max_rank, int(torch.count_nonzero(singular > tol).item())))
+        left = (u[:, :rank] * singular[:rank]).float().double()
+        right = vh[:rank, :].float().double()
+        out[layer_name] = left @ right
+    return out
 
 
 def save_lowrank_patch(
@@ -1396,8 +1416,8 @@ class AutoCalibrateConfig:
     """Model-agnostic zero-backprop auto-calibration settings for any Tier-1 whitebox adapter.
 
     Selects surgical layer stack and soft-nullspace damping purely through ``BaseCardAdapter``
-    using an internal source-grouped split of ``support`` + offline Golden perturbation budgets
-    (never accesses external validation or holdout splits).
+    using an internal source-grouped split of ``support`` + unlabeled offline Golden
+    perturbation budgets (never accesses external validation, holdout, or Golden labels).
     """
 
     max_pre_layers: int = 2
@@ -1419,6 +1439,71 @@ class AutoCalibrateConfig:
     max_per_sign: int = 2500
     golden_eval_limit: int = 2000
     seed: int = 42
+    # Risk-budgeted calibration extensions (defaults preserve bit-identical strict behavior)
+    risk_profile: str = "strict"
+    clean_drift_weight: float = 3.0
+    golden_rms_weight: float = 2.0
+    max_clean_p95_worse: float | None = None
+    clean_anchor_threshold: float | None = None
+    num_refinement_passes: int = 1
+    refinement_step_scales: tuple[float, ...] = (1.0, 0.5, 0.25)
+    enforce_lowrank_parity: bool = False
+    ru_compete_with_sequential: bool = True
+    ru_allow_uncapped_unfold: bool = False
+    ru_try_polish: bool = False
+
+    @classmethod
+    def for_risk_profile(cls, profile: str = "strict", **overrides) -> "AutoCalibrateConfig":
+        """Construct a named unlabeled risk-budget preset (``strict`` | ``balanced`` | ``aggressive``)."""
+        key = str(profile).strip().lower()
+        if key == "strict":
+            base: dict = {}
+        elif key == "balanced":
+            base = dict(
+                risk_profile="balanced",
+                lam_grid=(1e-4, 1e-3, 1e-2),
+                mu_grid=(0.004, 0.015, 0.06),
+                deadzone_grid=(0.30, 0.50),
+                anchor_weight=2.0,
+                residual_clamp=7.5,
+                max_golden_rms=0.085,
+                max_golden_p99_diff=0.28,
+                max_clean_drift=0.10,
+                max_clean_p95_worse=0.35,
+                clean_drift_weight=1.5,
+                golden_rms_weight=0.6,
+                clean_anchor_threshold=0.35,
+                num_refinement_passes=2,
+                enforce_lowrank_parity=True,
+                ru_compete_with_sequential=True,
+                ru_allow_uncapped_unfold=True,
+                ru_try_polish=True,
+            )
+        elif key == "aggressive":
+            base = dict(
+                risk_profile="aggressive",
+                lam_grid=(1e-3, 1e-2, 1e-1),
+                mu_grid=(0.002, 0.008, 0.03),
+                deadzone_grid=(0.20, 0.35),
+                anchor_weight=1.0,
+                residual_clamp=7.5,
+                max_golden_rms=0.18,
+                max_golden_p99_diff=0.55,
+                max_clean_drift=0.18,
+                max_clean_p95_worse=0.60,
+                clean_drift_weight=0.8,
+                golden_rms_weight=0.2,
+                clean_anchor_threshold=0.35,
+                num_refinement_passes=2,
+                enforce_lowrank_parity=True,
+                ru_compete_with_sequential=True,
+                ru_allow_uncapped_unfold=True,
+                ru_try_polish=True,
+            )
+        else:
+            raise ValueError(f"Unsupported risk profile {profile!r}; expected 'strict', 'balanced', or 'aggressive'")
+        base.update(overrides)
+        return cls(**base)
 
 
 class _CachedEntryAdapter(BaseCardAdapter):
@@ -1627,6 +1712,8 @@ def auto_calibrate_pre_fusion(
     gd_base_logs = _predict_log_cards(eval_adapter, gd_eval_ex, batch_size)
 
     def _build_stages(lam_rel: float, mu_rel: float, deadzone: float, pure_golden: bool) -> tuple[PreFusionStageConfig, ...]:
+        decoupled = cfg.clean_anchor_threshold is not None
+        clean_th = float(cfg.clean_anchor_threshold) if decoupled else float(deadzone)
         out_stages = []
         for lname in layer_stack:
             mod = targets[lname]
@@ -1640,8 +1727,9 @@ def auto_calibrate_pre_fusion(
                     anchor_weight=float(cfg.anchor_weight),
                     error_threshold=float(deadzone),
                     deadzone_threshold=float(deadzone),
-                    clean_threshold=float(deadzone),
+                    clean_threshold=clean_th,
                     low_error_c0_weight=0.0 if pure_golden else 1.0,
+                    decouple_clean_threshold=decoupled,
                     residual_clamp=float(cfg.residual_clamp),
                     width_weight_power=0.5,
                     tail_weight_beta=1.0,
@@ -1654,21 +1742,97 @@ def auto_calibrate_pre_fusion(
             )
         return tuple(out_stages)
 
-    # Compact universal candidate grid
+    def _score_candidate(
+        active_adapter: BaseCardAdapter,
+        cand_deltas: dict[str, Tensor],
+    ) -> tuple[dict[str, float | bool], dict[str, Tensor]]:
+        deployed = (
+            _compress_deltas_lowrank(cand_deltas, max_rank=cfg.max_rank)
+            if cfg.enforce_lowrank_parity
+            else cand_deltas
+        )
+        try:
+            for lname, dw in deployed.items():
+                active_adapter.apply_delta(lname, dw)
+            val_cand_logs = _predict_log_cards(active_adapter, val_examples, batch_size)
+            gd_cand_logs = _predict_log_cards(active_adapter, gd_eval_ex, batch_size)
+        finally:
+            active_adapter.rollback()
+
+        gd_diff = np.abs(gd_cand_logs - gd_base_logs)
+        gd_rms = float(np.sqrt(np.mean(gd_diff ** 2))) if len(gd_diff) else 0.0
+        gd_p99 = float(np.percentile(gd_diff, 99)) if len(gd_diff) else 0.0
+        gd_max = float(np.max(gd_diff)) if len(gd_diff) else 0.0
+
+        val_cand_abs = np.abs(val_cand_logs - val_true_logs)
+        cand_p99 = float(np.percentile(val_cand_abs, 99))
+        cand_tail_mae = float(np.mean(val_cand_abs[tail_mask])) if np.any(tail_mask) else float(np.mean(val_cand_abs))
+        cand_clean_mae = float(np.mean(val_cand_abs[clean_mask])) if np.any(clean_mask) else 0.0
+        if np.any(clean_mask):
+            clean_worse = np.maximum(0.0, val_cand_abs[clean_mask] - val_base_abs[clean_mask])
+            clean_p95_worse = float(np.percentile(clean_worse, 95))
+        else:
+            clean_p95_worse = 0.0
+
+        p99_gain = base_p99 - cand_p99
+        tail_gain = base_tail_mae - cand_tail_mae
+        clean_drift = max(0.0, cand_clean_mae - base_clean_mae)
+        score = (
+            0.6 * p99_gain
+            + 0.4 * tail_gain
+            - float(cfg.clean_drift_weight) * clean_drift
+            - float(cfg.golden_rms_weight) * gd_rms
+        )
+        within_budget = (
+            gd_rms <= cfg.max_golden_rms
+            and gd_p99 <= cfg.max_golden_p99_diff
+            and clean_drift <= cfg.max_clean_drift
+            and (cfg.max_clean_p95_worse is None or clean_p95_worse <= cfg.max_clean_p95_worse)
+        )
+        metrics: dict[str, float | bool] = {
+            "golden_rms_diff": round(gd_rms, 5),
+            "golden_p99_diff": round(gd_p99, 5),
+            "golden_max_diff": round(gd_max, 5),
+            "cal_val_p99_gain": round(p99_gain, 4),
+            "cal_val_tail_mae_gain": round(tail_gain, 4),
+            "cal_val_clean_drift": round(clean_drift, 4),
+            "cal_val_clean_p95_worse": round(clean_p95_worse, 4),
+            "score": round(score, 4),
+            "within_budget": bool(within_budget),
+            "_raw_score": float(score),
+            "_raw_gd_rms": float(gd_rms),
+            "_raw_gd_p99": float(gd_p99),
+            "_raw_clean_drift": float(clean_drift),
+        }
+        return metrics, deployed
+
+    # Compact universal candidate grid (preserves exact strict grid order when risk_profile == 'strict')
     grid: list[tuple[float, float, float, bool]] = []
-    for pure_gd in cfg.pure_golden_options:
-        for dz in cfg.deadzone_grid:
-            for mu_r in cfg.mu_grid:
-                grid.append((cfg.lam_grid[-1], mu_r, dz, pure_gd))
-    if len(cfg.lam_grid) > 1:
-        # Also include tighter spectral nullspace candidates on the middle/strong damping points
-        lam_tight = cfg.lam_grid[0]
-        for mu_r in cfg.mu_grid[1:]:
-            grid.append((lam_tight, mu_r, cfg.deadzone_grid[0], True))
+    if cfg.risk_profile == "strict":
+        for pure_gd in cfg.pure_golden_options:
+            for dz in cfg.deadzone_grid:
+                for mu_r in cfg.mu_grid:
+                    grid.append((cfg.lam_grid[-1], mu_r, dz, pure_gd))
+        if len(cfg.lam_grid) > 1:
+            lam_tight = cfg.lam_grid[0]
+            for mu_r in cfg.mu_grid[1:]:
+                grid.append((lam_tight, mu_r, cfg.deadzone_grid[0], True))
+    else:
+        seen_grid: set[tuple[float, float, float, bool]] = set()
+        for lam_idx, lam_r in enumerate(cfg.lam_grid):
+            gd_opts = cfg.pure_golden_options if lam_idx >= len(cfg.lam_grid) - 2 else (cfg.pure_golden_options[0],)
+            dz_opts = cfg.deadzone_grid if lam_idx >= len(cfg.lam_grid) - 1 else (cfg.deadzone_grid[0],)
+            for pure_gd in gd_opts:
+                for dz in dz_opts:
+                    for mu_r in cfg.mu_grid:
+                        key = (float(lam_r), float(mu_r), float(dz), bool(pure_gd))
+                        if key not in seen_grid:
+                            seen_grid.add(key)
+                            grid.append(key)
 
     trials: list[dict] = []
-    best_safe: tuple[float, tuple[PreFusionStageConfig, ...], dict] | None = None
-    best_fallback: tuple[float, float, tuple[PreFusionStageConfig, ...], dict] | None = None
+    best_safe: tuple[float, tuple[PreFusionStageConfig, ...], dict, dict[str, Tensor]] | None = None
+    best_fallback: tuple[float, float, tuple[PreFusionStageConfig, ...], dict, dict[str, Tensor]] | None = None
     stage0_cache: dict | None = {} if cfg.use_fast_cache else None
 
     for lam_r, mu_r, dz, pure_gd in grid:
@@ -1693,70 +1857,52 @@ def auto_calibrate_pre_fusion(
             continue
 
         try:
-            for lname, dw in cand_deltas.items():
-                eval_adapter.apply_delta(lname, dw)
-            val_cand_logs = _predict_log_cards(eval_adapter, val_examples, batch_size)
-            gd_cand_logs = _predict_log_cards(eval_adapter, gd_eval_ex, batch_size)
+            metrics, deployed_deltas = _score_candidate(eval_adapter, cand_deltas)
         except Exception as exc:
             trials.append({
                 "lam_rel": lam_r, "mu_rel": mu_r, "deadzone": dz, "pure_golden_c0": pure_gd,
                 "status": f"eval_error:{type(exc).__name__}",
             })
             continue
-        finally:
-            eval_adapter.rollback()
 
-        gd_diff = np.abs(gd_cand_logs - gd_base_logs)
-        gd_rms = float(np.sqrt(np.mean(gd_diff ** 2))) if len(gd_diff) else 0.0
-        gd_p99 = float(np.percentile(gd_diff, 99)) if len(gd_diff) else 0.0
-        gd_max = float(np.max(gd_diff)) if len(gd_diff) else 0.0
-
-        val_cand_abs = np.abs(val_cand_logs - val_true_logs)
-        cand_p99 = float(np.percentile(val_cand_abs, 99))
-        cand_tail_mae = float(np.mean(val_cand_abs[tail_mask])) if np.any(tail_mask) else float(np.mean(val_cand_abs))
-        cand_clean_mae = float(np.mean(val_cand_abs[clean_mask])) if np.any(clean_mask) else 0.0
-
-        p99_gain = base_p99 - cand_p99
-        tail_gain = base_tail_mae - cand_tail_mae
-        clean_drift = max(0.0, cand_clean_mae - base_clean_mae)
-        score = 0.6 * p99_gain + 0.4 * tail_gain - 3.0 * clean_drift - 2.0 * gd_rms
-
-        within_budget = (
-            gd_rms <= cfg.max_golden_rms
-            and gd_p99 <= cfg.max_golden_p99_diff
-            and clean_drift <= cfg.max_clean_drift
-        )
+        score = float(metrics["_raw_score"])
+        gd_rms = float(metrics["_raw_gd_rms"])
+        clean_drift = float(metrics["_raw_clean_drift"])
+        within_budget = bool(metrics["within_budget"])
         rec = {
             "lam_rel": lam_r,
             "mu_rel": mu_r,
             "deadzone": dz,
             "pure_golden_c0": pure_gd,
-            "golden_rms_diff": round(gd_rms, 5),
-            "golden_p99_diff": round(gd_p99, 5),
-            "golden_max_diff": round(gd_max, 5),
-            "cal_val_p99_gain": round(p99_gain, 4),
-            "cal_val_tail_mae_gain": round(tail_gain, 4),
-            "cal_val_clean_drift": round(clean_drift, 4),
-            "score": round(score, 4),
-            "within_budget": bool(within_budget),
+            "golden_rms_diff": metrics["golden_rms_diff"],
+            "golden_p99_diff": metrics["golden_p99_diff"],
+            "golden_max_diff": metrics["golden_max_diff"],
+            "cal_val_p99_gain": metrics["cal_val_p99_gain"],
+            "cal_val_tail_mae_gain": metrics["cal_val_tail_mae_gain"],
+            "cal_val_clean_drift": metrics["cal_val_clean_drift"],
+            "cal_val_clean_p95_worse": metrics["cal_val_clean_p95_worse"],
+            "score": metrics["score"],
+            "within_budget": within_budget,
         }
         trials.append(rec)
 
         if within_budget and score >= cfg.min_calibration_score:
             if best_safe is None or score > best_safe[0]:
-                best_safe = (score, stages, rec)
+                best_safe = (score, stages, rec, deployed_deltas)
         elif cfg.allow_budget_relaxation and score >= cfg.min_calibration_score and clean_drift <= cfg.max_clean_drift * 2.0:
             # Prefer smallest golden_rms_diff only when caller explicitly permits budget relaxation
             if best_fallback is None or (gd_rms < best_fallback[0] - 1e-6) or (abs(gd_rms - best_fallback[0]) <= 1e-6 and score > best_fallback[1]):
-                best_fallback = (gd_rms, score, stages, rec)
+                best_fallback = (gd_rms, score, stages, rec, deployed_deltas)
 
-    # Generic narrow-bottleneck Route-and-Unfold fallback when standard sequential fit abstains
+    # Generic narrow-bottleneck Route-and-Unfold: competes head-to-head against sequential when detected
     bottleneck_triple = (
         _detect_narrow_bottleneck_triple(targets, layer_stack, head_layer)
         if cfg.enable_bottleneck_fallback
         else None
     )
-    if best_safe is None and bottleneck_triple is not None:
+    should_try_ru = bottleneck_triple is not None and (best_safe is None or cfg.ru_compete_with_sequential)
+    if should_try_ru:
+        assert bottleneck_triple is not None
         up_layer, rt_layer, uf_layer = bottleneck_triple
         ru_trials: list[dict] = []
         best_ru: tuple[float, RouteAndUnfoldConfig, dict] | None = None
@@ -1764,15 +1910,30 @@ def auto_calibrate_pre_fusion(
         up_rank = max(1, min(cfg.max_rank, int(targets[up_layer].weight.shape[0]), int(targets[up_layer].weight.shape[1])))
         rms_cap_hi = float(cfg.max_golden_rms) * 0.85
         rms_cap_lo = float(cfg.max_golden_rms) * 0.55
-        ru_grid = (
-            (-3.5, 8e-6, 0.18, 1e-6, 0.05, rms_cap_hi),
-            (-3.5, 4e-6, 0.35, 1e-6, 0.08, rms_cap_lo),
-            (-2.0, 1e-5, 0.25, 1e-6, 0.08, rms_cap_hi),
-            (-2.0, 5e-6, 0.35, 1e-6, 0.10, rms_cap_lo),
-            (2.0,  1e-5, 0.25, 1e-6, 0.08, rms_cap_hi),
-            (3.5,  4e-6, 0.35, 1e-6, 0.08, rms_cap_lo),
-        )
-        for alpha_r, lam_p, mu_p, lam_u, mu_u, rms_cap in ru_grid:
+        ru_grid: list[tuple[float, float, float, float, float, float | None, bool]] = [
+            (-3.5, 8e-6, 0.18, 1e-6, 0.05, rms_cap_hi, False),
+            (-3.5, 4e-6, 0.35, 1e-6, 0.08, rms_cap_lo, False),
+            (-2.0, 1e-5, 0.25, 1e-6, 0.08, rms_cap_hi, False),
+            (-2.0, 5e-6, 0.35, 1e-6, 0.10, rms_cap_lo, False),
+            (2.0,  1e-5, 0.25, 1e-6, 0.08, rms_cap_hi, False),
+            (3.5,  4e-6, 0.35, 1e-6, 0.08, rms_cap_lo, False),
+        ]
+        if cfg.ru_allow_uncapped_unfold:
+            ru_grid.extend([
+                (-3.5, 8e-6, 0.18, 1e-6, 0.05, None, False),
+                (-3.5, 4e-5, 0.12, 1e-5, 0.03, None, False),
+                (-3.5, 2e-4, 0.08, 5e-5, 0.02, None, False),
+                (-2.5, 2e-5, 0.15, 5e-6, 0.04, None, False),
+            ])
+        if cfg.ru_try_polish:
+            ru_grid.extend([
+                (-3.5, 8e-6, 0.18, 1e-6, 0.05, None, True),
+                (-3.5, 4e-5, 0.12, 1e-5, 0.03, None, True),
+            ])
+        ru_err_th = 1.2 if cfg.risk_profile == "strict" else 0.8
+        ru_res_clamp = 6.5 if cfg.risk_profile == "strict" else float(cfg.residual_clamp)
+        ru_uf_clamp = max(7.5, ru_res_clamp)
+        for alpha_r, lam_p, mu_p, lam_u, mu_u, rms_cap, try_polish in ru_grid:
             ru_cfg = RouteAndUnfoldConfig(
                 upstream_layer=up_layer,
                 routing_layer=rt_layer,
@@ -1783,12 +1944,15 @@ def auto_calibrate_pre_fusion(
                 mu_pre=float(mu_p),
                 lam_unfold=float(lam_u),
                 mu_unfold=float(mu_u),
-                unfold_golden_rms_cap=float(rms_cap),
+                error_threshold=float(ru_err_th),
+                residual_clamp=float(ru_res_clamp),
+                unfold_residual_clamp=float(ru_uf_clamp),
+                unfold_golden_rms_cap=None if rms_cap is None else float(rms_cap),
                 width_weight_power=0.5,
                 tail_weight_beta=0.5,
                 max_per_sign=cfg.max_per_sign,
                 seed=cfg.seed,
-                enable_polish=False,
+                enable_polish=bool(try_polish),
             )
             try:
                 cand_deltas, _ = fit_route_and_unfold(
@@ -1805,33 +1969,13 @@ def auto_calibrate_pre_fusion(
                 ru_trials.append({"mode": "route_and_unfold", "alpha_route": alpha_r, "status": "insufficient_fit"})
                 continue
             try:
-                for lname, dw in cand_deltas.items():
-                    adapter.apply_delta(lname, dw)
-                val_cand_logs = _predict_log_cards(adapter, val_examples, batch_size)
-                gd_cand_logs = _predict_log_cards(adapter, gd_eval_ex, batch_size)
+                metrics, _ = _score_candidate(adapter, cand_deltas)
             except Exception as exc:
                 ru_trials.append({"mode": "route_and_unfold", "alpha_route": alpha_r, "status": f"eval_error:{type(exc).__name__}"})
                 continue
-            finally:
-                adapter.rollback()
 
-            gd_diff = np.abs(gd_cand_logs - gd_base_logs)
-            gd_rms = float(np.sqrt(np.mean(gd_diff ** 2))) if len(gd_diff) else 0.0
-            gd_p99 = float(np.percentile(gd_diff, 99)) if len(gd_diff) else 0.0
-            gd_max = float(np.max(gd_diff)) if len(gd_diff) else 0.0
-            val_cand_abs = np.abs(val_cand_logs - val_true_logs)
-            cand_p99 = float(np.percentile(val_cand_abs, 99))
-            cand_tail_mae = float(np.mean(val_cand_abs[tail_mask])) if np.any(tail_mask) else float(np.mean(val_cand_abs))
-            cand_clean_mae = float(np.mean(val_cand_abs[clean_mask])) if np.any(clean_mask) else 0.0
-            p99_gain = base_p99 - cand_p99
-            tail_gain = base_tail_mae - cand_tail_mae
-            clean_drift = max(0.0, cand_clean_mae - base_clean_mae)
-            score = 0.6 * p99_gain + 0.4 * tail_gain - 3.0 * clean_drift - 2.0 * gd_rms
-            within_budget = (
-                gd_rms <= cfg.max_golden_rms
-                and gd_p99 <= cfg.max_golden_p99_diff
-                and clean_drift <= cfg.max_clean_drift
-            )
+            score = float(metrics["_raw_score"])
+            within_budget = bool(metrics["within_budget"])
             ru_rec = {
                 "mode": "route_and_unfold",
                 "alpha_route": alpha_r,
@@ -1839,21 +1983,25 @@ def auto_calibrate_pre_fusion(
                 "mu_pre": mu_p,
                 "lam_unfold": lam_u,
                 "mu_unfold": mu_u,
-                "golden_rms_diff": round(gd_rms, 5),
-                "golden_p99_diff": round(gd_p99, 5),
-                "golden_max_diff": round(gd_max, 5),
-                "cal_val_p99_gain": round(p99_gain, 4),
-                "cal_val_tail_mae_gain": round(tail_gain, 4),
-                "cal_val_clean_drift": round(clean_drift, 4),
-                "score": round(score, 4),
-                "within_budget": bool(within_budget),
+                "unfold_golden_rms_cap": rms_cap,
+                "enable_polish": bool(try_polish),
+                "golden_rms_diff": metrics["golden_rms_diff"],
+                "golden_p99_diff": metrics["golden_p99_diff"],
+                "golden_max_diff": metrics["golden_max_diff"],
+                "cal_val_p99_gain": metrics["cal_val_p99_gain"],
+                "cal_val_tail_mae_gain": metrics["cal_val_tail_mae_gain"],
+                "cal_val_clean_drift": metrics["cal_val_clean_drift"],
+                "cal_val_clean_p95_worse": metrics["cal_val_clean_p95_worse"],
+                "score": metrics["score"],
+                "within_budget": within_budget,
             }
             ru_trials.append(ru_rec)
             if within_budget and score >= cfg.min_calibration_score:
                 if best_ru is None or score > best_ru[0]:
                     best_ru = (score, ru_cfg, ru_rec)
 
-        if best_ru is not None:
+        trials.extend(ru_trials)
+        if best_ru is not None and (best_safe is None or best_ru[0] > best_safe[0]):
             final_deltas, final_meta = fit_route_and_unfold(
                 adapter,
                 rows,
@@ -1863,43 +2011,114 @@ def auto_calibrate_pre_fusion(
                 batch_size=batch_size,
                 golden_extra_weights=golden_extra_weights,
             )
+            if cfg.enforce_lowrank_parity:
+                final_deltas = _compress_deltas_lowrank(final_deltas, max_rank=cfg.max_rank)
             return final_deltas, {
                 "status": "calibrated_bottleneck_route_and_unfold",
+                "risk_profile": cfg.risk_profile,
                 "layer_stack": list(layer_stack),
                 "bottleneck_triple": list(bottleneck_triple),
                 "relaxed_golden_budget": False,
                 "used_suffix_cache": False,
+                "refinement_passes_used": 1,
                 "selected_trial": best_ru[2],
                 "selected_route_config": asdict(best_ru[1]),
                 "cal_train_rows": len(cal_train),
                 "cal_val_rows": len(cal_val),
-                "trials_evaluated": len(trials) + len(ru_trials),
-                "trials": trials + ru_trials,
+                "trials_evaluated": len(trials),
+                "trials": trials,
                 "final_route_meta": final_meta,
             }
-        trials.extend(ru_trials)
 
     if best_safe is not None:
+        chosen_score = best_safe[0]
         chosen_stages = best_safe[1]
-        chosen_rec = best_safe[2]
+        chosen_rec = dict(best_safe[2])
+        chosen_d1_cal = best_safe[3]
         relaxed = False
     elif cfg.allow_budget_relaxation and best_fallback is not None:
+        chosen_score = best_fallback[1]
         chosen_stages = best_fallback[2]
-        chosen_rec = best_fallback[3]
+        chosen_rec = dict(best_fallback[3])
+        chosen_d1_cal = best_fallback[4]
         relaxed = True
     else:
         return {}, {
             "status": "abstained_no_safe_positive_candidate",
+            "risk_profile": cfg.risk_profile,
             "layer_stack": list(layer_stack),
             "bottleneck_triple": list(bottleneck_triple) if bottleneck_triple else None,
             "relaxed_golden_budget": False,
             "used_suffix_cache": used_suffix_cache,
+            "refinement_passes_used": 0,
             "trials_evaluated": len(trials),
             "trials": trials,
         }
 
+    # Optional Pass-2 zero-backprop residual refinement with rank-16 parity & step backtracking
+    chosen_pass2_eta = 0.0
+    pass2_trials: list[dict] = []
+    if cfg.num_refinement_passes >= 2 and not relaxed:
+        try:
+            for lname, dw in chosen_d1_cal.items():
+                eval_adapter.apply_delta(lname, dw)
+            cal_d2, _ = fit_pre_fusion_sequential(
+                eval_adapter,
+                cal_train,
+                golden_examples,
+                golden_occurrences,
+                chosen_stages,
+                head_layer=head_layer,
+                batch_size=batch_size,
+                golden_extra_weights=golden_extra_weights,
+                stage0_cache=None,
+            )
+        except InsufficientFitError:
+            cal_d2 = {}
+        finally:
+            eval_adapter.rollback()
+
+        if cal_d2:
+            best_eta_score = chosen_score
+            for eta in cfg.refinement_step_scales:
+                eta_f = float(eta)
+                if eta_f <= 0.0:
+                    continue
+                comb = {
+                    lname: chosen_d1_cal[lname] + eta_f * cal_d2[lname]
+                    if lname in chosen_d1_cal and lname in cal_d2
+                    else (chosen_d1_cal[lname] if lname in chosen_d1_cal else eta_f * cal_d2[lname])
+                    for lname in dict.fromkeys((*chosen_d1_cal.keys(), *cal_d2.keys()))
+                }
+                comb_lr = _compress_deltas_lowrank(comb, max_rank=cfg.max_rank)
+                try:
+                    m2, _ = _score_candidate(eval_adapter, comb_lr)
+                except Exception as exc:
+                    pass2_trials.append({"pass": 2, "eta": eta_f, "status": f"eval_error:{type(exc).__name__}"})
+                    continue
+                s2 = float(m2["_raw_score"])
+                wb2 = bool(m2["within_budget"])
+                p2_rec = {
+                    "pass": 2,
+                    "eta": eta_f,
+                    "golden_rms_diff": m2["golden_rms_diff"],
+                    "golden_p99_diff": m2["golden_p99_diff"],
+                    "golden_max_diff": m2["golden_max_diff"],
+                    "cal_val_p99_gain": m2["cal_val_p99_gain"],
+                    "cal_val_tail_mae_gain": m2["cal_val_tail_mae_gain"],
+                    "cal_val_clean_drift": m2["cal_val_clean_drift"],
+                    "cal_val_clean_p95_worse": m2["cal_val_clean_p95_worse"],
+                    "score": m2["score"],
+                    "within_budget": wb2,
+                }
+                pass2_trials.append(p2_rec)
+                if wb2 and s2 > best_eta_score + 1e-4:
+                    best_eta_score = s2
+                    chosen_pass2_eta = eta_f
+                    chosen_rec = {**chosen_rec, **p2_rec, "pass2_eta": eta_f}
+
     # Final closed-form refit on full support + Golden with winning universal configuration
-    final_deltas, final_metas = fit_pre_fusion_sequential(
+    final_d1, final_metas = fit_pre_fusion_sequential(
         eval_adapter,
         rows,
         golden_examples,
@@ -1909,19 +2128,75 @@ def auto_calibrate_pre_fusion(
         batch_size=batch_size,
         golden_extra_weights=golden_extra_weights,
     )
+    if cfg.enforce_lowrank_parity:
+        final_d1 = _compress_deltas_lowrank(final_d1, max_rank=cfg.max_rank)
+
+    final_deltas = final_d1
+    final_pass2_eta = 0.0
+    final_pass2_metas: list[dict] = []
+    if chosen_pass2_eta > 0.0:
+        try:
+            for lname, dw in final_d1.items():
+                eval_adapter.apply_delta(lname, dw)
+            final_d2, final_pass2_metas = fit_pre_fusion_sequential(
+                eval_adapter,
+                rows,
+                golden_examples,
+                golden_occurrences,
+                chosen_stages,
+                head_layer=head_layer,
+                batch_size=batch_size,
+                golden_extra_weights=golden_extra_weights,
+            )
+        except InsufficientFitError:
+            final_d2 = {}
+        finally:
+            eval_adapter.rollback()
+
+        if final_d2:
+            # Verify full-support Pass-2 stays inside the unlabeled Golden drift envelope
+            rms_tol = cfg.max_golden_rms * 1.15
+            p99_tol = cfg.max_golden_p99_diff * 1.15
+            for cand_eta in (chosen_pass2_eta, chosen_pass2_eta * 0.5):
+                comb_f = {
+                    lname: final_d1[lname] + cand_eta * final_d2[lname]
+                    if lname in final_d1 and lname in final_d2
+                    else (final_d1[lname] if lname in final_d1 else cand_eta * final_d2[lname])
+                    for lname in dict.fromkeys((*final_d1.keys(), *final_d2.keys()))
+                }
+                comb_f_lr = _compress_deltas_lowrank(comb_f, max_rank=cfg.max_rank)
+                try:
+                    for lname, dw in comb_f_lr.items():
+                        eval_adapter.apply_delta(lname, dw)
+                    gd_chk = _predict_log_cards(eval_adapter, gd_eval_ex, batch_size)
+                finally:
+                    eval_adapter.rollback()
+                gd_d = np.abs(gd_chk - gd_base_logs)
+                chk_rms = float(np.sqrt(np.mean(gd_d ** 2))) if len(gd_d) else 0.0
+                chk_p99 = float(np.percentile(gd_d, 99)) if len(gd_d) else 0.0
+                if chk_rms <= rms_tol and chk_p99 <= p99_tol:
+                    final_deltas = comb_f_lr
+                    final_pass2_eta = float(cand_eta)
+                    break
+
     return final_deltas, {
         "status": "calibrated",
+        "risk_profile": cfg.risk_profile,
         "layer_stack": list(layer_stack),
         "bottleneck_triple": list(bottleneck_triple) if bottleneck_triple else None,
         "relaxed_golden_budget": relaxed,
         "used_suffix_cache": used_suffix_cache,
+        "refinement_passes_used": 2 if final_pass2_eta > 0.0 else 1,
+        "final_pass2_eta": final_pass2_eta,
+        "pass2_trials": pass2_trials,
         "selected_trial": chosen_rec,
         "selected_stages": [asdict(st) for st in chosen_stages],
         "cal_train_rows": len(cal_train),
         "cal_val_rows": len(cal_val),
-        "trials_evaluated": len(trials),
+        "trials_evaluated": len(trials) + len(pass2_trials),
         "trials": trials,
         "final_stage_metas": final_metas,
+        "final_pass2_metas": final_pass2_metas,
     }
 
 

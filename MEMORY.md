@@ -1,5 +1,23 @@
 # Surgeon / WSP-Card 项目记忆
 
+## 三档无标注可控风险预算改造与真机实测收据（2026-12-11，`risk-budget-eval-r1`）
+
+1. **核心方法改造（保留默认 `strict` 行为逐位不变，全程严格无标注保护集，零泄题）**：
+   - `price_repro/wsp_card/core/pre_fusion_surgery.py`：新增 `AutoCalibrateConfig.for_risk_profile("strict" | "balanced" | "aggressive")`；修复三处源码隐患——① 1 维窄瓶颈下 `Route-and-Unfold` 与常规级联同台竞选（不再仅在 `best_safe is None` 时触发）并放开 `unfold_golden_rms_cap` 与 `enable_polish` 候选；② 解耦 `clean_threshold` 与 `deadzone`（`decouple_clean_threshold=True` 固定好样本锚定门限 `0.35`）；③ 引入 `_compress_deltas_lowrank` 确保校准评估与上线 16 秩 `float32` 压缩逐位一致；新增放宽档位下的 2 轮零梯度残差精修（带步长回退 `1.0 / 0.5 / 0.25` 与原始冻结基线漂移核验）以及内部验证正常样本单条 P95 单向退化检查（`max_clean_p95_worse`）。
+   - `price_repro/wsp_card/core/factorized_sketch.py`：新增 `FactorizedSketchConfig.for_risk_profile("strict" | "balanced" | "aggressive")`（`output_deadzone: 0.90 -> 0.55 -> 0.30`，同步放宽 `lam_rel / mu_rel / deadzone_threshold`）。
+   - `price_repro/wsp_card/pipeline.py` 与 `__init__.py`：新增与三档风险预算同步的第 5 步验收门禁 `RiskAcceptanceGate` / `acceptance_gate_for_risk_profile`（`strict: 0% & r50<=1.01`, `balanced: <=1% & r50<=1.03`, `aggressive: <=3% & r50<=1.06`）。
+   - 新增单测 `price_repro/tests/test_wsp_risk_budget.py`（5 项专项测试），全量回归 `PYTHONPATH=. pytest -q tests/test_wsp_*.py` 通过 **`711 passed in 177.46s`**。
+2. **真机 PostgreSQL 13.1 V7 三档实测收据**（脚本 `price_repro/tools/wsp_eval_risk_budget.py`，收据 `.runtime/wsp-card/risk-budget-eval-r1/risk_budget_report.json`、`risk_budget_table.csv`、`matched_risk_four_methods.csv`，耗时 `2785.03s`，官方权重 SHA-256 不变，PG 全停机）：
+   - **白盒路线 A（同可改层单一变量对照，`+0.0 ms` 推理延迟，体积 `34.8–115.6 KB`）**：
+     - `PRICE @ TPC-DS (240)`：`strict` `Imp=7/Cost=-0.41% (0/500·0/200)` → **`balanced`** **`Imp=175/Reg=0/Cost=-20.44%, rtQ99=7.45, PE99=1.029 (0/500·2/200, r50=1.0309)`**，240/240 ABBA 提速 **`-15.25%`**（降本桶 `-19.05%`, 125 快 / 33 慢）→ `aggressive` `Imp=169/Cost=-20.32% (0/500·2/200, r50=1.0228)`，ABBA `-12.84%`。
+     - `QueryFormer 3-Layer @ TPC-DS (240)`（6.4s，2 轮精修）：`strict` `-3.03% (0/500)` → **`balanced`** **`-6.54%, rtQ99=5.46, Imp=41 (0/500, r50=1.0182)`** → `aggressive` **`-7.02%, rtQ99=4.04, Imp=43 (3/500, r50=1.0270)`**。
+     - `QueryFormer Pre3 @ TPC-DS (240)`（2 轮精修）：`strict` `-4.35% (0/500)` → **`balanced`** **`-7.41%, rtQ99=4.59, PE99=1.544, Imp=47 (0/500, r50=1.0030)`**（同时反过最严 `strict` 门禁）→ `aggressive` `-6.69% (0/500)`。
+     - `MSCN @ TPC-DS (240)`（34.8 KB）：`strict` `-2.74% (0/500)` → **`balanced`** **`-3.70%, rtQ99=4.11, Imp=17 (4/500)`** → **`aggressive`** **`-4.28%, rtQ99=3.28, PE99=1.067, Imp=24/Reg=0 (9/500)`**（追平全参微调 `-4.28%`）。
+     - `ALECE @ TPC-DS (240)`（115.6 KB，2 轮精修）：`strict` `-8.17% (0/500)` → **`balanced`** **`-8.36%, rtQ99=1.47, Imp=37 (1/500)`** → **`aggressive`** **`-8.57%, rtQ99=1.45, PE99=1.056, Imp=41/Reg=0 (9/500)`**（超过全参微调与 DDUp）。
+     - `PRICE @ IMDB (150)`（57.7 KB）：`strict` `-50.19% (Imp=13/Reg=2, 0/200·0/500)` → **`balanced`** **`-50.65% (Imp=15/Reg=5, 0/200·0/500, r50=0.9998)`**，30s ABBA 总提速 **`-58.37%`**（降本桶 7/7 全快 `-79.35%`）→ `aggressive` `-50.55% (Imp=17/Reg=3, PE99=3.704, 1/200·0/500)`，30s ABBA `-38.89%`（降本桶 9/9 全快 `-76.65%`，含 16 条近打平抖动）。
+   - **黑盒路线 B（外挂草图，`< 1.1s`）**：`PG Native @ IMDB` 收益巨大（`strict +0.01% -> balanced -5.04% (0/197) -> aggressive -11.55% (1/197, PE99 4.385->3.185)`）；`PG Native @ TPC-DS` 稳步微增（`-22.81% -> -22.97% -> -23.02%`，三档均 `0/500`）；`DistJoin v3 @ IMDB` 如期证实放低死区引出计划抖动（`rtQ99 2149->1429`、`PE99 2.822->2.373`，但 `Cost +0.49% -> +2.59% / +2.65%`），应维持严格档。
+   - **四方法同退化档位公平对比（`matched_risk_four_methods.csv`）**：在 `0% / <=1% / <=3%` 三档下，`WSP-Card` 在 `PRICE@TPC-DS`、`MSCN`、`ALECE` 上三档全部第一；在 `QueryFormer` 上全面领先同层 `AlphaEdit / LIMAO`、仅低于改全部 9.4 MB 权重的全参 `DDUp (-12.46%)`；在 `PRICE@IMDB` 上 `0%` 档断层第一（`-50.65%` vs `-18.30%`），`<=1%` 档以 `0` 退化优于 `DDUp (-50.48%)`，`<=3%` 档代价略低于 `DDUp (-53.38%) / AlphaEdit (-53.75%)` 但保护集退化与 `rtQ99` 更优。
+
 ## 五项核心优化与实库验证收据（2026-12-10，`matched-safety-pareto-r1` / `multiround-continual-r1` / `auto-cal-v2-r1`）
 
 1. **优化 1：同 0 退化安全线扫参对比（51 组真实 PG 13.1 V7 实测）**：

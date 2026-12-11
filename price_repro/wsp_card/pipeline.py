@@ -118,6 +118,113 @@ class JudgeVerdict:
     scope: str = "val_judge"  # "val_judge" | "holdout"
 
 
+@dataclass(frozen=True)
+class RiskAcceptanceGate:
+    """Synchronized Step-5 PostgreSQL EXPLAIN acceptance gate parameterized by risk profile.
+
+    Enforces matching Golden regression-rate and median Q-error drift tolerances across
+    ``strict`` (0% Golden regressions, r50 <= 1.01), ``balanced`` (<= 1% Golden regressions,
+    r50 <= 1.03), and ``aggressive`` (<= 3% Golden regressions, r50 <= 1.06).
+    """
+
+    risk_profile: str = "strict"
+    max_golden_regression_rate: float = 0.0
+    max_golden_q50_ratio: float = 1.01
+    require_nonpositive_cost_change: bool = False
+
+    def evaluate(
+        self,
+        *,
+        golden_same_regressions: int,
+        golden_same_total: int,
+        golden_q50_ratio: float,
+        golden_cross_regressions: int = 0,
+        golden_cross_total: int = 0,
+        total_cost_change_pct: float | None = None,
+        scope: str = "val_judge",
+    ) -> JudgeVerdict:
+        same_rate = (
+            float(golden_same_regressions) / float(golden_same_total)
+            if golden_same_total > 0
+            else 0.0
+        )
+        cross_rate = (
+            float(golden_cross_regressions) / float(golden_cross_total)
+            if golden_cross_total > 0
+            else 0.0
+        )
+        failures: list[str] = []
+        if same_rate > self.max_golden_regression_rate + 1e-12:
+            failures.append(
+                f"same_golden_reg_rate={same_rate:.4f}>{self.max_golden_regression_rate:.4f}"
+            )
+        if golden_cross_total > 0 and cross_rate > self.max_golden_regression_rate + 1e-12:
+            failures.append(
+                f"cross_golden_reg_rate={cross_rate:.4f}>{self.max_golden_regression_rate:.4f}"
+            )
+        if float(golden_q50_ratio) > self.max_golden_q50_ratio + 1e-12:
+            failures.append(
+                f"golden_q50_ratio={float(golden_q50_ratio):.4f}>{self.max_golden_q50_ratio:.4f}"
+            )
+        if (
+            self.require_nonpositive_cost_change
+            and total_cost_change_pct is not None
+            and float(total_cost_change_pct) > 0.0
+        ):
+            failures.append(f"total_cost_change_pct={float(total_cost_change_pct):.4f}>0.0")
+        passed = len(failures) == 0
+        summary = {
+            "risk_profile": self.risk_profile,
+            "same_golden_regressions": int(golden_same_regressions),
+            "same_golden_total": int(golden_same_total),
+            "same_golden_reg_rate": round(same_rate, 5),
+            "cross_golden_regressions": int(golden_cross_regressions),
+            "cross_golden_total": int(golden_cross_total),
+            "cross_golden_reg_rate": round(cross_rate, 5),
+            "golden_q50_ratio": round(float(golden_q50_ratio), 5),
+            "max_golden_regression_rate": float(self.max_golden_regression_rate),
+            "max_golden_q50_ratio": float(self.max_golden_q50_ratio),
+            "total_cost_change_pct": total_cost_change_pct,
+        }
+        return JudgeVerdict(
+            passed=passed,
+            summary=summary,
+            reason="" if passed else "; ".join(failures),
+            scope=scope,
+        )
+
+
+def acceptance_gate_for_risk_profile(
+    profile: str = "strict",
+    *,
+    require_nonpositive_cost_change: bool = False,
+) -> RiskAcceptanceGate:
+    """Return the Step-5 acceptance gate synchronized with ``AutoCalibrateConfig.for_risk_profile``."""
+    key = str(profile).strip().lower()
+    if key == "strict":
+        return RiskAcceptanceGate(
+            risk_profile="strict",
+            max_golden_regression_rate=0.0,
+            max_golden_q50_ratio=1.01,
+            require_nonpositive_cost_change=require_nonpositive_cost_change,
+        )
+    if key == "balanced":
+        return RiskAcceptanceGate(
+            risk_profile="balanced",
+            max_golden_regression_rate=0.01,
+            max_golden_q50_ratio=1.03,
+            require_nonpositive_cost_change=require_nonpositive_cost_change,
+        )
+    if key == "aggressive":
+        return RiskAcceptanceGate(
+            risk_profile="aggressive",
+            max_golden_regression_rate=0.03,
+            max_golden_q50_ratio=1.06,
+            require_nonpositive_cost_change=require_nonpositive_cost_change,
+        )
+    raise ValueError(f"Unsupported risk profile {profile!r}; expected 'strict', 'balanced', or 'aggressive'")
+
+
 JudgeCallback = Callable[[BaseCardAdapter, int], JudgeVerdict | Mapping[str, Any]]
 
 
@@ -559,10 +666,12 @@ __all__ = [
     "JudgeCallback",
     "JudgeVerdict",
     "PipelineState",
+    "RiskAcceptanceGate",
     "RouteAndUnfoldConfig",
     "WSPCardPipelineConfig",
     "WSPCardResult",
     "WorkloadDiagnosisResult",
+    "acceptance_gate_for_risk_profile",
     "compute_plan_critical_weights",
     "default_price_plan_critical_stages",
     "default_price_route_and_unfold_config",
